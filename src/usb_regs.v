@@ -40,9 +40,8 @@ module usb_regs (
     output reg         cmd_data1,
     output reg         cmd_any,
     output reg         cmd_pend,
-    input  wire        sie_cmd_ack,
     output wire [6:0]  len_reg,
-    output wire        iso,
+    output reg         iso,
     output wire [7:0]  buf_rdata,
     input  wire        sie_buf_we,
     input  wire [7:0]  sie_buf_wdata,
@@ -57,7 +56,6 @@ module usb_regs (
     input  wire [6:0]  sie_len_val,
     input  wire [3:0]  sie_irq_set,
 
-    output reg  [3:0]  irq,
     output wire        irq_pin
 );
 
@@ -67,19 +65,17 @@ module usb_regs (
                ADDR_LEN = 4'h9, ADDR_DATA = 4'hA, ADDR_FL = 4'hB,
                ADDR_FH = 4'hC, ADDR_BUF = 4'hD, ADDR_HBUF = 4'hE;
 
-    reg [3:0] irq_en;
+    reg [3:0] irq, irq_en;
     reg [7:0] result;
     reg [7:0] token;
 
     // BUF: [1] SBUF (SIE buffer) [2] AUTO_SWAP [3] ISO
     reg       sbuf, auto_swap;
-    reg       iso_reg;
     // HBUF: [0] buffer accessed by DATA/LEN over SPI/I2C
     reg       hbuf;
     reg [6:0] len0, len1;
     reg [5:0] sptr, hptr;
 
-    assign iso     = iso_reg;
     assign len_reg = sbuf ? len1 : len0;
 
     // 128-byte packet buffer: tnt's rf_top register file, 32 words x 32 bits;
@@ -91,7 +87,7 @@ module usb_regs (
     reg         fw_valid;
     wire [31:0] ra_data, rb_data;
 
-    // select active port for writes / side effects
+    // select the active port (SPI while CS_N is low, else I2C)
     wire        sel_a = a_active;
     wire [3:0]  waddr  = sel_a ? a_addr  : b_addr;
     wire [7:0]  wdata  = sel_a ? a_wdata : b_wdata;
@@ -152,9 +148,8 @@ module usb_regs (
 
     // single read port muxed by interface: SPI when CS_N low, else I2C
     reg [7:0] rdata_r;
-    wire [3:0] raddr = sel_a ? a_addr : b_addr;
     always @* begin
-        case (raddr)
+        case (waddr)
             ADDR_ID:     rdata_r = 8'h5B;
             ADDR_CTRL:   rdata_r = {2'b0, ctrl};
             ADDR_STATUS: rdata_r = {3'b0, vbus, busy | cmd_pend, se0_long, dp_sync, dm_sync};
@@ -168,7 +163,7 @@ module usb_regs (
             ADDR_DATA:   rdata_r = host_rdata;
             ADDR_FL:     rdata_r = frame[7:0];
             ADDR_FH:     rdata_r = {5'b0, frame[10:8]};
-            ADDR_BUF:    rdata_r = {4'b0, iso_reg, auto_swap, sbuf, 1'b0};
+            ADDR_BUF:    rdata_r = {4'b0, iso, auto_swap, sbuf, 1'b0};
             ADDR_HBUF:   rdata_r = {7'b0, hbuf};
             default:     rdata_r = 8'h00;
         endcase
@@ -193,7 +188,7 @@ module usb_regs (
             token     <= 0;
             sbuf      <= 0;
             auto_swap <= 0;
-            iso_reg   <= 0;
+            iso       <= 0;
             hbuf      <= 0;
             sptr      <= 0;
             hptr      <= 0;
@@ -232,22 +227,10 @@ module usb_regs (
                     ADDR_CTRL:   ctrl <= wdata[5:0];
                     ADDR_IRQ_EN: irq_en <= wdata[3:0];
                     ADDR_ADDR:   addr_reg <= wdata[6:0];
-                    ADDR_CMD: begin
-                        if (ctrl[0]) begin
-                            // host: queue the op until the SIE can start it
-                            if (!busy && !cmd_pend && wdata[5:4] != 2'b11) begin
-                                cmd_ep    <= wdata[3:0];
-                                cmd_op    <= wdata[5:4];
-                                cmd_data1 <= wdata[6];
-                                cmd_any   <= wdata[7];
-                                cmd_pend  <= 1;
-                            end
-                        end else if (!busy) begin
-                            cmd_ep    <= wdata[3:0];
-                            cmd_op    <= wdata[5:4];
-                            cmd_data1 <= wdata[6];
-                            cmd_any   <= wdata[7];
-                        end
+                    // host: queue the op until the SIE can start it
+                    ADDR_CMD: if (!busy && (!ctrl[0] || (!cmd_pend && wdata[5:4] != 2'b11))) begin
+                        {cmd_any, cmd_data1, cmd_op, cmd_ep} <= wdata;
+                        if (ctrl[0]) cmd_pend <= 1;
                     end
                     ADDR_LEN: begin
                         if (hbuf) len1 <= wdata[6:0];
@@ -256,7 +239,7 @@ module usb_regs (
                     ADDR_BUF: begin
                         sbuf      <= wdata[1];
                         auto_swap <= wdata[2];
-                        iso_reg   <= wdata[3];
+                        iso       <= wdata[3];
                     end
                     ADDR_HBUF: hbuf <= wdata[0];
                     default: ;
@@ -268,7 +251,9 @@ module usb_regs (
                    | sie_irq_set;
 
             if (sie_res_wr) result <= sie_res_val;
-            if (sie_tok_wr) token  <= sie_tok_val;
+            // TOKEN freezes while IRQ.DONE is pending, so it still names the
+            // completed op's token (its EP, with CMD.ANY) when software looks
+            if (sie_tok_wr && !irq[0]) token <= sie_tok_val;
             // sie_len_wr arrives the same cycle as op_done: the LEN write
             // lands in the OLD SBUF (nonblocking), before any auto-swap.
             if (sie_len_wr) begin
@@ -277,13 +262,13 @@ module usb_regs (
             end
 
             // AUTO_SWAP: toggle SBUF on a completed non-NAK/non-STALL op
-            if (sie_op_done && sie_res_wr && auto_swap &&
+            if (sie_op_done && auto_swap &&
                 sie_res_val[6:4] == 3'b0 &&
                 sie_res_val[3:0] != 4'ha && sie_res_val[3:0] != 4'he)
                 sbuf <= ~sbuf;
 
-            // pending host op: the SIE started it, or host mode left
-            if (sie_cmd_ack || !ctrl[0])
+            // pending host op: the SIE started it (BUSY), or host mode left
+            if (busy || !ctrl[0])
                 cmd_pend <= 0;
         end
     end

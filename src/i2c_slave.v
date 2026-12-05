@@ -55,11 +55,9 @@ module i2c_slave (
     wire start_ev = sda_fall && scl_f;
     wire stop_ev  = sda_rise && scl_f;
 
-    localparam ST_IDLE = 0, ST_ADDR = 1, ST_ACKA = 2,
-               ST_RX   = 3, ST_ACKD = 4, ST_TX = 5,
-               ST_TXA  = 6, ST_WAIT = 7, ST_ACKB = 8, ST_ACKD2 = 9,
-               ST_TXS  = 10;
-    reg [3:0] state;
+    localparam ST_IDLE = 0, ST_ADDR = 1, ST_ACKA = 2, ST_ACKB = 3,
+               ST_RX   = 4, ST_TXS  = 5, ST_TX   = 6, ST_TXA  = 7;
+    reg [2:0] state;
 
     reg [7:0] sr;         // shared shift register (rx and tx)
     reg [2:0] bit_cnt;
@@ -108,7 +106,7 @@ module i2c_slave (
                                 state  <= ST_ACKA;
                                 rw     <= in_byte[0];
                             end else begin
-                                state <= ST_WAIT; // not us
+                                state <= ST_IDLE; // not us
                             end
                         end
                     end
@@ -136,7 +134,7 @@ module i2c_slave (
                         bit_cnt <= bit_cnt + 1;
                         if (bit_cnt == 7) begin
                             bit_cnt <= 0;
-                            state   <= ST_ACKD;
+                            state   <= ST_ACKA;
                             if (!got_ptr) begin
                                 got_ptr <= 1;
                                 addr    <= in_byte[3:0];
@@ -147,14 +145,6 @@ module i2c_slave (
                         end
                     end
 
-                    ST_ACKD: if (scl_fall) begin
-                        sda_oe <= 1; // ACK, asserted only in the low half
-                        state <= ST_ACKD2;
-                    end
-                    ST_ACKD2: if (scl_fall) begin
-                        sda_oe <= 0;
-                        state  <= ST_RX;
-                    end
 
                     // bit_cnt = bits of this byte already driven (bit 7 is
                     // driven on entry): falls 1..7 drive bits 6..0, the
@@ -185,18 +175,15 @@ module i2c_slave (
                                 bit_cnt <= 1;
                                 state   <= ST_TX;
                             end else begin
-                                state <= ST_WAIT;
+                                state <= ST_IDLE;
                             end
                         end
                     end
 
-                    ST_WAIT: sda_oe <= 0;
                     default: state <= ST_IDLE;
                 endcase
             end
         end
     end
-
-    wire _unused = &{bit_cnt, 1'b0};
 
 endmodule

@@ -21,7 +21,6 @@ module usb_sie (
     input  wire        cmd_data1,
     input  wire        cmd_any,
     input  wire        cmd_pend,
-    output reg         cmd_ack,
     input  wire [6:0]  len_reg,
     input  wire        iso,
     input  wire [7:0]  buf_rdata,
@@ -31,17 +30,17 @@ module usb_sie (
     output reg         se0_long,
     output reg  [10:0] frame,
     output reg         buf_we,
-    output reg  [7:0]  buf_wdata,
+    output wire [7:0]  buf_wdata,
     output reg         buf_inc,
     output reg         bufptr_clr,
     output reg         op_done,
-    output reg         res_wr,
+    output wire        res_wr,
     output reg  [7:0]  res_val,
     output reg         tok_wr,
     output wire [7:0]  tok_val,
     output reg         len_wr,
     output wire [6:0]  len_val,
-    output reg  [3:0]  irq_set,
+    output wire [3:0]  irq_set,
     output wire        tx_dp,
     output wire        tx_dm,
     output wire        tx_oe,
@@ -52,8 +51,10 @@ module usb_sie (
     localparam TK_HS=2'd0, TK_TOKEN=2'd1, TK_DATA=2'd2;
     // Transaction FSM states
     localparam S_IDLE=3'd0, S_WAIT=3'd1, S_DEVACK=3'd2, S_DEVDATA=3'd3;
-    // response timeout in clocks (28 bit times measured to rxactive)
-    localparam [6:0] TIMEOUT = 7'd112;
+    // response timeout in clocks, counted from the end of our EOP's J to
+    // rxactive (the end of the reply's SYNC): a reply whose SYNC starts more
+    // than ~17 bit times after our SE0->J times out (USB 2.0 7.1.19.1: 16-18)
+    localparam [6:0] TIMEOUT = 7'd98;
     // RESULT.ERR codes
     localparam [2:0] ERR_OK = 3'd0, ERR_TIMEOUT = 3'd1, ERR_BAD = 3'd2,
                      ERR_OVERFLOW = 3'd3, ERR_UNEXPECTED = 3'd4;
@@ -102,20 +103,25 @@ module usb_sie (
     );
 
     wire phy_oe = ~phy_tx_oen;
+    // The PHY releases the bus on the SE0->J edge of its EOP. Keep driving
+    // its idle J for one more bit (EOP = 2 bits SE0 + 1 bit J, USB 2.0
+    // 7.1.13.2): a sharp J edge, and >= 2 bit times between our packets.
+    reg  [2:0] eop_j;
+    wire drv_oe = phy_oe | (eop_j != 0);
     // blank our receiver while we transmit or while FORCE_K is asserted
-    wire rx_blank  = phy_oe | ctrl[4];
+    wire rx_blank  = drv_oe | ctrl[4];
     wire rxact     = utmi_rxactive & ~rx_blank;
     wire rxv       = utmi_rxvalid & ~rx_blank;
 
-    assign tx_oe = phy_oe | ctrl[3] | ctrl[4];
+    assign tx_oe = drv_oe | ctrl[3] | ctrl[4];
     assign tx_dp = ctrl[3] ? 1'b0 : ctrl[4] ? 1'b0 : phy_tx_dp;
     assign tx_dm = ctrl[3] ? 1'b0 : ctrl[4] ? 1'b1 : phy_tx_dm;
     assign tx_active = phy_oe & ~ctrl[3];
 
     // ---- our own line state for STATUS/IRQ.LINE (unchanged semantics) ----
     reg [1:0] dp_s, dm_s;
-    reg [7:0] se0_count;
-    reg [7:0] line_idle_count;
+    reg [6:0] se0_count;
+    reg [6:0] line_idle_count;
     reg line_sample_dp, line_sample_dm;
     reg line_reported_dp, line_reported_dm;
     reg old_se0_long;
@@ -138,13 +144,12 @@ module usb_sie (
 
     // ---- TX byte sequencer ----
     reg        tx_ours;      // a tx_job-issued packet is in flight
-    reg        phy_oe_d;
+    reg        drv_oe_d;
     reg        tx_done;
     reg [3:0]  tx_pid;
     reg [10:0] tx_tok;
     reg [1:0]  tx_kind;
     reg [7:0]  tx_rem;       // bytes remaining after the PID byte
-    reg [1:0]  tx_crc_mode;  // 0 none, 1 crc16, 2 crc5
 
     // ---- transaction FSM ----
     reg [2:0] tstate;
@@ -153,6 +158,7 @@ module usb_sie (
     reg [3:0] tok_pid;       // device: PID of the token that opened this op
     reg       pend_iso;      // device: current op is isochronous (no handshake)
     // host uses cmd_op/cmd_ep/cmd_data1 live: regs freeze them while busy
+    reg [3:1] irq_hi;
     reg [15:0] sof_timer;
     reg        sof_pending;
 
@@ -163,6 +169,12 @@ module usb_sie (
     wire [3:0] tok_ep   = {rx_byte[2:0], tok_lo[7]}; // last token byte in rx_byte
     assign tok_val = {rx_pid, tok_ep};
     assign len_val = rxcnt - 3;
+    assign irq_set = {irq_hi, op_done};
+    assign res_wr = op_done;
+    wire ep_hit    = (tok_ep == cmd_ep);
+    wire dev_rx_ok = (rx_pid == 4'hd) ? (cmd_op != 0)
+                                      : (cmd_op == 1 && (cmd_any || ep_hit));
+    assign buf_wdata = rx_byte;
 
     // Queue a packet for transmission.
     task tx_job;
@@ -180,9 +192,9 @@ module usb_sie (
             tx_done <= 0;
             crc <= 16'hffff;
             case (kind)
-                TK_HS:    begin tx_crc_mode <= 0; tx_rem <= 0;            end
-                TK_TOKEN: begin tx_crc_mode <= 2; tx_rem <= 8'd2;         end
-                default:  begin tx_crc_mode <= 1; tx_rem <= {1'b0, dlen} + 8'd2;
+                TK_HS:    begin tx_rem <= 0;            end
+                TK_TOKEN: begin tx_rem <= 8'd2;         end
+                default:  begin tx_rem <= {1'b0, dlen} + 8'd2;
                                 bufptr_clr <= 1;                          end
             endcase
         end
@@ -224,34 +236,32 @@ module usb_sie (
             pend_eval <= 0;
             rx_packet_done <= 0;
             tx_ours <= 0;
-            phy_oe_d <= 0;
+            drv_oe_d <= 0;
+            eop_j <= 0;
             txv <= 0;
             txd <= 0;
             tx_pid <= 0;
             tx_tok <= 0;
             tx_kind <= 0;
             tx_rem <= 0;
-            tx_crc_mode <= 0;
             tx_done <= 0;
             tstate <= S_IDLE;
             tim <= 0;
             pend_hs <= 0;
+            tok_pid <= 0;
             pend_iso <= 0;
-            cmd_ack <= 0;
             sof_timer <= 0;
             sof_pending <= 0;
             frame <= 0;
             busy <= 0;
             buf_we <= 0;
-            buf_wdata <= 0;
             buf_inc <= 0;
             bufptr_clr <= 0;
             op_done <= 0;
-            res_wr <= 0;
             res_val <= 0;
             tok_wr <= 0;
             len_wr <= 0;
-            irq_set <= 0;
+            irq_hi <= 0;
         end else begin
             dp_s <= {dp_s[0], dp_in};
             dm_s <= {dm_s[0], dm_in};
@@ -260,27 +270,25 @@ module usb_sie (
             tx_done <= 0;
             bufptr_clr <= 0;
             op_done <= 0;
-            res_wr <= 0;
             tok_wr <= 0;
             len_wr <= 0;
-            irq_set <= 0;
+            irq_hi <= 0;
             rx_packet_done <= 0;
             buf_we <= 0;
             buf_inc <= 0;
-            cmd_ack <= 0;
 
             // SE0 detect / line-idle irq
             if (rx_se0) begin
-                if (se0_count != 8'hff)
+                if (se0_count != 7'd127)
                     se0_count <= se0_count + 1;
-                if (se0_count >= 8'd127)
+                else
                     se0_long <= 1;
             end else begin
                 se0_count <= 0;
                 se0_long <= 0;
             end
             if (se0_long != old_se0_long) begin
-                irq_set[2] <= 1;
+                irq_hi[2] <= 1;
                 old_se0_long <= se0_long;
                 if (se0_long) begin
                     line_reported_dp <= 0;
@@ -293,14 +301,14 @@ module usb_sie (
                 line_sample_dp <= dp_s[1];
                 line_sample_dm <= dm_s[1];
                 line_idle_count <= 0;
-            end else if (line_idle_count != 8'hff) begin
+            end else if (line_idle_count != 7'd127) begin
                 line_idle_count <= line_idle_count + 1;
             end
-            if (line_idle_count == 8'd127 &&
+            if (line_idle_count == 7'd127 &&
                 (dp_s[1] != line_reported_dp || dm_s[1] != line_reported_dm)) begin
                 line_reported_dp <= dp_s[1];
                 line_reported_dm <= dm_s[1];
-                irq_set[2] <= 1;
+                irq_hi[2] <= 1;
             end
 
             // Host SOF timer
@@ -327,7 +335,8 @@ module usb_sie (
 
             // ---------------- UTMI RX byte layer ----------------
             rxact_d <= rxact;
-            phy_oe_d <= phy_oe;
+            drv_oe_d <= drv_oe;
+            eop_j <= phy_oe ? 3'd4 : eop_j - {2'b0, eop_j != 0};
             if (rxact && !rxact_d) begin
                 // start of packet (first byte after SYNC)
                 rxcnt <= 0;
@@ -353,7 +362,6 @@ module usb_sie (
                         tok_lo <= utmi_data_in;
                     if (rxcnt >= 1 && rxcnt < 65 && rx_accept) begin
                         buf_we <= 1;
-                        buf_wdata <= utmi_data_in;
                     end
                     // CRC covers every byte after the PID
                     cf <= {3'b0, utmi_data_in};
@@ -372,7 +380,7 @@ module usb_sie (
 
             // ---------------- UTMI TX byte layer ----------------
             // tx_done when the PHY finishes driving (our packets only)
-            if (phy_oe_d && !phy_oe && tx_ours) begin
+            if (drv_oe_d && !drv_oe && tx_ours) begin
                 tx_done <= 1;
                 tx_ours <= 0;
             end
@@ -383,16 +391,16 @@ module usb_sie (
                     tx_rem <= tx_rem - 1;
                     txd <= tx_next;
                     // feed body bits into the CRC
-                    if (tx_crc_mode == 2 && tx_rem == 8'd2) begin
+                    if (tx_kind == TK_TOKEN && tx_rem == 8'd2) begin
                         cf <= tx_tok;
                         cfcnt <= 11;
                         cf5 <= 1;
-                    end else if (tx_crc_mode == 1 && tx_rem > 8'd2) begin
+                    end else if (tx_kind == TK_DATA && tx_rem > 8'd2) begin
                         cf <= {3'b0, buf_rdata};
                         cfcnt <= 8;
                         cf5 <= 0;
                     end
-                    if (tx_crc_mode == 1 && tx_rem > 8'd2)
+                    if (tx_kind == TK_DATA && tx_rem > 8'd2)
                         buf_inc <= 1;
                 end
             end
@@ -402,7 +410,7 @@ module usb_sie (
             if (rx_packet_done) begin
                 if (!ctrl[0]) begin
                     // corrupted packets are ignored in device mode
-                    if (rxcnt >= 1 && rx_pid_ok && !rx_err) begin
+                    if (rx_pid_ok && !rx_err) begin
                         // ---------- device ----------
                         if (rx_pid[1:0] == 2'b01 && rxcnt == 3 && crc[4:0] == 5'h6) begin
                             // any new token ends a pending data/ACK phase: the
@@ -411,68 +419,52 @@ module usb_sie (
                             rx_accept <= 0;
                             if (rx_pid == 4'h5) begin
                                 frame <= {rx_byte[2:0], tok_lo};
-                                irq_set[1] <= 1;
+                                irq_hi[1] <= 1;
                             end else if (tok_addr == addr_reg) begin
                                 tok_wr <= 1;
                                 tok_pid <= rx_pid;
-                                pend_iso <= iso && tok_ep == cmd_ep &&
+                                pend_iso <= iso && ep_hit &&
                                             (rx_pid == 4'h1 || rx_pid == 4'h9);
 
                                 if (rx_pid == 4'h9) begin
-                                    if (cmd_op == 2 && tok_ep == cmd_ep) begin
+                                    if (cmd_op == 2 && ep_hit) begin
                                         tx_job(TK_DATA, cmd_data1 ? 4'hb : 4'h3, 11'd0, len_reg);
                                         tstate <= S_DEVACK;
                                         tim <= 0;
                                     end else begin
-                                        tx_job(TK_HS, (cmd_op == 3 && tok_ep == cmd_ep) ? 4'he : 4'ha, 11'd0, 7'd0);
-                                        irq_set[3] <= 1;
+                                        // isochronous endpoint: never a handshake
+                                        if (!(iso && ep_hit))
+                                            tx_job(TK_HS, (cmd_op == 3 && ep_hit) ? 4'he : 4'ha, 11'd0, 7'd0);
+                                        irq_hi[3] <= 1;
                                     end
                                 end else if (rx_pid == 4'h1 || rx_pid == 4'hd) begin
-                                    if (rx_pid == 4'hd)
-                                        // SETUP never NAKed: unarmed -> no handshake
-                                        pend_hs <= (cmd_op != 0) ? 4'h2 : 4'h0;
-                                    else if (cmd_op == 1 && (cmd_any || tok_ep == cmd_ep))
-                                        pend_hs <= 4'h2;
-                                    else if (cmd_op == 3 && tok_ep == cmd_ep)
-                                        pend_hs <= 4'he;
-                                    else
-                                        pend_hs <= 4'ha;
-                                    rx_accept <= (rx_pid == 4'hd) ? (cmd_op != 0) :
-                                                 (cmd_op == 1 && (cmd_any || tok_ep == cmd_ep));
-                                    if ((rx_pid == 4'hd && cmd_op != 0) ||
-                                        (rx_pid == 4'h1 && cmd_op == 1 &&
-                                         (cmd_any || tok_ep == cmd_ep)))
-                                        bufptr_clr <= 1;
-                                    if ((rx_pid == 4'hd ? (cmd_op == 0) :
-                                         !(cmd_op == 1 && (cmd_any || tok_ep == cmd_ep))))
-                                        irq_set[3] <= 1;
+                                    // SETUP never NAKed: unarmed -> no handshake
+                                    pend_hs <= dev_rx_ok              ? 4'h2 :
+                                               (rx_pid == 4'hd)       ? 4'h0 :
+                                               (cmd_op == 3 && ep_hit) ? 4'he : 4'ha;
+                                    rx_accept <= dev_rx_ok;
+                                    if (dev_rx_ok) bufptr_clr <= 1;
+                                    else           irq_hi[3] <= 1;
                                     tstate <= S_DEVDATA;
                                     tim <= 0;
                                 end
                             end
                         end else if ((rx_pid == 4'h3 || rx_pid == 4'hb) && tstate == S_DEVDATA) begin
                             // data phase of OUT/SETUP
+                            rx_accept <= 0;
+                            tstate <= S_IDLE;
                             if (rxcnt >= 3 && crc == 16'hb001) begin
-                                rx_accept <= 0;
                                 if (pend_hs == 4'h2) begin
                                     len_wr <= 1;
-                                    res_wr <= 1;
                                     res_val <= {(rx_pid == 4'hb), 3'b0, tok_pid};
                                     op_done <= 1;
-                                    irq_set[0] <= 1;
                                 end
                                 if (!pend_iso && pend_hs != 4'h0)
                                     tx_job(TK_HS, pend_hs, 11'd0, 7'd0);
-                                tstate <= S_IDLE;
-                            end else begin
-                                rx_accept <= 0;
-                                tstate <= S_IDLE;
                             end
                         end else if (rx_pid == 4'h2 && tstate == S_DEVACK) begin
                             op_done <= 1;
-                            res_wr <= 1;
                             res_val <= {4'b0, tok_pid};
-                            irq_set[0] <= 1;
                             tstate <= S_IDLE;
                         end
                     end
@@ -483,9 +475,7 @@ module usb_sie (
                     rx_accept <= 0;
                     tstate <= S_IDLE;
                     op_done <= 1;
-                    res_wr <= 1;
-                    irq_set[0] <= 1;
-                    if (rxcnt == 0 || !rx_pid_ok || rx_err) begin
+                    if (!rx_pid_ok || rx_err) begin
                         // PID check, bit-stuff or line error
                         res_val <= {1'b0, ERR_BAD, 4'h0};
                     end else if (rx_pid == 4'ha || rx_pid == 4'he ||
@@ -517,14 +507,13 @@ module usb_sie (
                 S_IDLE: begin
                     // !tx_ours: let the previous packet's tx_done be seen
                     // first (tx_job clears it), else e.g. IRQ.SOF is lost
-                    if (ctrl[0] && !busy && sof_pending && !phy_oe && !txv && !tx_ours) begin
+                    if (ctrl[0] && !busy && sof_pending && !drv_oe && !txv && !tx_ours) begin
                         tx_job(TK_TOKEN, 4'h5, frame, 7'd0);
                         sof_pending <= 0;
-                    end else if (ctrl[0] && cmd_pend && cmd_op != 3 && !phy_oe && !txv &&
+                    end else if (ctrl[0] && cmd_pend && cmd_op != 3 && !drv_oe && !txv &&
                                  !tx_ours && (!ctrl[2] || sof_timer < 16'd44928) &&
-                                 !sof_pending && !busy) begin
+                                 !busy) begin
                         busy <= 1;
-                        cmd_ack <= 1;
                         tx_job(TK_TOKEN, cmd_op == 2 ? 4'h9 : (cmd_op == 0 ? 4'hd : 4'h1),
                                {cmd_ep, addr_reg}, 7'd0);
                         // only IN may write the buffer (OUT/SETUP keep their
@@ -533,7 +522,7 @@ module usb_sie (
                         bufptr_clr <= 1;
                     end
                     // host token done -> chain data packet or wait for IN response
-                    if (busy && tx_done && tstate == S_IDLE) begin
+                    if (busy && tx_done) begin
                         if (tx_pid == 4'h9) begin
                             tstate <= S_WAIT;
                             tim <= 0;
@@ -547,9 +536,7 @@ module usb_sie (
                                 busy <= 0;
                                 rx_accept <= 0;
                                 op_done <= 1;
-                                res_wr <= 1;
                                 res_val <= 8'h00;
-                                irq_set[0] <= 1;
                             end else begin
                                 tstate <= S_WAIT;
                                 tim <= 0;
@@ -557,17 +544,15 @@ module usb_sie (
                         end
                     end
                     if (tx_done && tx_pid == 4'h5)
-                        irq_set[1] <= 1;
+                        irq_hi[1] <= 1;
                 end
                 S_WAIT, S_DEVACK: begin
                     // iso device IN: complete when the data packet is sent
                     if (tstate == S_DEVACK && pend_iso && tx_done) begin
                         op_done <= 1;
-                        res_wr <= 1;
                         res_val <= {4'b0, tok_pid};
-                        irq_set[0] <= 1;
                         tstate <= S_IDLE;
-                    end else if (rxact || phy_oe || txv) begin
+                    end else if (rxact || drv_oe || txv) begin
                         tim <= 0; // own transmit still in flight
                     end else if (tim == TIMEOUT-1) begin
                         tstate <= S_IDLE;
@@ -575,9 +560,7 @@ module usb_sie (
                             busy <= 0;
                             rx_accept <= 0;
                             op_done <= 1;
-                            res_wr <= 1;
                             res_val <= {1'b0, ERR_TIMEOUT, 4'h0};
-                            irq_set[0] <= 1;
                         end
                         // device: no ACK keeps the IN endpoint armed
                     end else tim <= tim + 1;
@@ -596,6 +579,6 @@ module usb_sie (
         end
     end
 
-    wire _unused = &{cmd_any, utmi_linestate, 1'b0};
+    wire _unused = &{utmi_linestate, 1'b0};
 
 endmodule

@@ -3,7 +3,9 @@
 A USB 1.1 **full-speed (12 Mb/s) host *and* device controller** in a 2x2
 Tiny Tapeout tile area. A host processor (e.g. a Linux SBC or a microcontroller)
 drives it through an 8-bit register map over **SPI** or **I2C**; both slave
-interfaces are always active and see the same registers. The register map is
+interfaces are always active and see the same registers (use one at a time:
+while SPI `CS_N` is low, I2C writes are dropped and I2C reads return the
+register SPI is addressing). The register map is
 designed for the Linux `regmap` API (8-bit registers, 8-bit values,
 auto-incrementing bursts, one non-incrementing FIFO port), so a Linux HCD /
 UDC driver is a thin layer on top of it.
@@ -57,7 +59,7 @@ Unlisted registers read 0. Reset value of every register is 0 unless noted.
 | 0x5 | `ADDR` | RW | [6:0] host: target device address; device: own address |
 | 0x6 | `CMD` | RW | [3:0] `EP` · [5:4] `OP` · [6] `DATA1` · [7] `ANY` — writing starts an operation, see below |
 | 0x7 | `RESULT` | R | [3:0] `PID` · [6:4] `ERR` · [7] `RX_DATA1` |
-| 0x8 | `TOKEN` | R | device: last token addressed to us: [3:0] EP · [7:4] PID |
+| 0x8 | `TOKEN` | R | device: last token addressed to us: [3:0] EP · [7:4] PID. Frozen while `IRQ.DONE` is set |
 | 0x9 | `LEN` | RW | [6:0] packet length 0-64 of buffer `HBUF` (values >64 undefined). Writing resets the host pointer to 0 |
 | 0xA | `DATA` | RW | port into buffer `HBUF`: accesses `buf[ptr]`, then `ptr = (ptr+1) mod 64`. Non-incrementing in bursts |
 | 0xB | `FRAME_L` | R | frame number [7:0]: host: last SOF sent; device: last SOF received |
@@ -79,11 +81,14 @@ NAK/STALL), for ping-pong operation. With one buffer just leave
 an OUT completes once its data packet is sent (`RESULT=0x00`, no handshake
 expected) and received IN data is not ACKed. Device: applies to the armed
 endpoint `CMD.EP` only — received OUT data completes the operation without a
-handshake and IN data completes it as soon as it is sent.
+handshake and IN data completes it as soon as it is sent. An IN to that
+endpoint while it is not armed for TX gets no reply at all (no NAK).
 
 `IRQ` bits are set by hardware and cleared by writing 1 (a set event in the
 same cycle wins). `DONE`: operation completed, `RESULT` valid. `SOF`: host:
-SOF sent; device: SOF received (`FRAME` updated). `LINE`: `SE0_LONG` changed.
+SOF sent; device: SOF received (`FRAME` updated). `LINE`: `SE0_LONG` changed,
+or the idle line settled (~2.7 µs) in a different J/K state than last
+reported (attach, resume K, low-speed idle).
 `NAK`: device only, a token addressed to us was NAKed or ignored (`TOKEN`
 says which; useful to learn what the host is asking for).
 
@@ -91,7 +96,7 @@ PIDs: OUT=0x1, IN=0x9, SOF=0x5, SETUP=0xD, DATA0=0x3, DATA1=0xB, ACK=0x2,
 NAK=0xA, STALL=0xE.
 
 `RESULT.ERR` (host mode): 0 `OK`, 1 `TIMEOUT` (no response started within
-~18 bit times), 2 `BAD` (CRC, bit-stuff, PID-check or line error; `PID`=0),
+~17 bit times of our EOP), 2 `BAD` (CRC, bit-stuff, PID-check or line error; `PID`=0),
 3 `OVERFLOW` (data packet longer than 64 bytes), 4 `UNEXPECTED` (valid packet
 of the wrong type, e.g. DATA in reply to SETUP/OUT, ACK in reply to IN, or a
 token; `PID` = the received PID). On every error the reply is not ACKed and
@@ -119,6 +124,8 @@ ends, then `IRQ.DONE` is raised. Writes to `CMD` while busy are ignored.
   with SOFs.
 * Bus reset: set `CTRL.FORCE_SE0` for 10-20 ms (software-timed), then clear
   it and set `SOF_EN` (SOFs are the keep-alive that prevents suspend).
+  Host-initiated suspend/resume is not supported: resume needs a low-speed
+  EOP right after the K, which `FORCE_K` cannot time; keep `SOF_EN=1`.
 
 #### Device mode (`CTRL.HOST=0`)
 
@@ -135,8 +142,12 @@ operation in `CMD.OP` (`EP` is the endpoint it applies to):
 When an armed operation completes (a packet was accepted and ACKed, or the
 host ACKed our IN data), hardware sets `CMD.OP=0`, fills `RESULT` (`PID` =
 the token PID SETUP/OUT/IN, `RX_DATA1` = toggle of received data) and
-`TOKEN`, sets `LEN` for received data and raises `IRQ.DONE`. Corrupted
-packets are ignored (no handshake, the host retries). Data toggles are
+`TOKEN`, sets `LEN` for received data and raises `IRQ.DONE`. `TOKEN` then
+stays frozen until `IRQ.DONE` is cleared, so read it (e.g. for the endpoint
+of an `ANY` receive) before clearing `DONE`. Corrupted packets are ignored
+(no handshake, the host retries). An OUT data packet longer than 64 bytes is
+still ACKed: only its first 64 bytes are stored and `LEN` reports the full
+count (up to 124). Data toggles are
 software's job: if `RX_DATA1` is not the expected toggle the packet is a
 retransmission whose ACK was lost — just re-arm. If the host does not ACK
 our IN data the operation stays armed and the same data is resent on the
