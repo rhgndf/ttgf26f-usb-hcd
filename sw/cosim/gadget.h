@@ -31,7 +31,7 @@ public:
         uint64_t resets = 0, setups = 0, stalls = 0, ctl_done = 0;
         uint64_t in_pkts[3] = {}, out_pkts[3] = {};   // per endpoint number 1 (bulk), 2 (interrupt)
         uint64_t out_bytes = 0, out_dups = 0;
-        uint64_t naks = 0, switches = 0, src_reloads = 0, irqs = 0;
+        uint64_t naks = 0, switches = 0, src_reloads = 0, irqs = 0, replugs = 0;
     } st;
     bool configured() const { return configured_; }
     uint8_t address() const { return addr_; }
@@ -49,7 +49,12 @@ private:
         }
     };
     static constexpr int NEP = 3;                 // endpoint numbers 0..2
+    static constexpr int REPLUG_MIN_MS = 10;      // floor for vendor request 0x5d
     static constexpr int INT_INTERVAL = 4;        // bInterval of 0x82 / 0x02 (frames)
+    // window in which the next poll of an interrupt endpoint is expected,
+    // relative to its last poll: the host retries bInterval frames later
+    static constexpr uint64_t PER_OPEN = INT_INTERVAL * CYC_PER_MS - 5 * CYC_PER_MS / 4;
+    static constexpr uint64_t PER_CLOSE = (INT_INTERVAL + 2) * CYC_PER_MS;
     enum Stage : uint8_t { IDLE, DATA_IN, DATA_OUT, STATUS_IN, STATUS_OUT, STALLED };
 
     void service();
@@ -57,6 +62,7 @@ private:
     void reset_state();
     void handle_done(uint8_t result, uint8_t token, uint8_t len);
     void handle_nak(uint8_t token);
+    void replug();
     void on_setup(uint8_t len);
     bool std_request(const uint8_t* s, std::vector<uint8_t>& resp);
     bool vendor_request(const uint8_t* s, std::vector<uint8_t>& resp);
@@ -66,6 +72,9 @@ private:
     void ep0_in_done();
     void finish_out_data();
     Arm want() const;
+    int per_due() const;                  // interrupt poll expected now: 0 IN, 1 OUT, -1
+    uint64_t per_wake() const;            // cycles to the next window edge
+    void per_mark(int dir);
     Arm rx_arm(int ep) const;
     bool ep_valid(uint8_t addr) const;    // 0x81 0x01 0x82 0x02
     void update_arm();
@@ -82,12 +91,14 @@ private:
     // USB device state
     uint8_t addr_ = 0;
     int pending_addr_ = -1;
+    int pending_replug_ms_ = 0;                 // 0x5d accepted, after its status stage
+    int replug_ms_ = 0;                         // status stage done: disconnect now
     bool configured_ = false;
     bool halt_in_[NEP] = {}, halt_out_[NEP] = {};   // [1]: 0x81/0x01, [2]: 0x82/0x02
     bool tog_in_[NEP] = {}, tog_out_[NEP] = {};     // next DATA1?
     uint8_t hint_ = 0;                          // last NAKed IN/OUT token
-    uint8_t per_hint_ = 0;                      // NAKed interrupt token being held
-    uint64_t per_until_ = 0;                    // ...until this cycle (or served)
+    uint64_t per_seen_[2] = {};                 // cycle of the last poll of 0x82 [0] /
+                                                // 0x02 [1] (NAKed or served), 0: none
 
     // EP0 control transfer
     Stage stage_ = IDLE;

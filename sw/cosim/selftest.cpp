@@ -42,7 +42,9 @@ private:
     }
     int bulk_out(int ep, bool& tog, const uint8_t* d, int n);
     int bulk_in(int ep, bool& tog, uint8_t* buf, int* actual);
-    bool wait_attach();
+    bool wait_attach(int ms = 20);
+    bool wait_detach(int ms);
+    void bus_reset();
     bool check_in_packets(int ep, bool& tog, int count, const char* what);
     int try_xfer(int ep, bool in, bool& tog, uint8_t* buf, int* n);
     void concurrent(bool int_in, int ms);
@@ -209,8 +211,8 @@ std::string Host::utf16(const uint8_t* d, int n) {
     return s;
 }
 
-bool Host::wait_attach() {
-    uint64_t deadline = now() + 20 * CYC_PER_MS;
+bool Host::wait_attach(int ms) {
+    uint64_t deadline = now() + ms * CYC_PER_MS;
     while (now() < deadline) {
         uint8_t st = h_.rd(R_STATUS);
         if (!(st & ST_SE0_LONG) && (st & ST_DP) && !(st & ST_DM)) return true;
@@ -218,6 +220,26 @@ bool Host::wait_attach() {
         h_.wr(R_IRQ, IRQ_LINE);
     }
     return false;
+}
+
+// D+ pulled low by the host's pull-downs: SE0 lasting > 2.6 us (SE0_LONG)
+bool Host::wait_detach(int ms) {
+    uint64_t deadline = now() + ms * CYC_PER_MS;
+    while (now() < deadline) {
+        if (h_.rd(R_STATUS) & ST_SE0_LONG) return true;
+        h_.wait_int(CYC_PER_MS / 10);
+        h_.wr(R_IRQ, IRQ_LINE);
+    }
+    return false;
+}
+
+// 2 ms bus reset, then SOFs
+void Host::bus_reset() {
+    h_.wr(R_CTRL, CTRL_HOST | CTRL_VBUS_EN | CTRL_FORCE_SE0);
+    h_.delay_us(2000);
+    h_.wr(R_CTRL, CTRL_HOST | CTRL_VBUS_EN | CTRL_SOF_EN);
+    h_.delay_us(1000);
+    h_.wr(R_IRQ, 0x0f);
 }
 
 // IN `count` packets from 0x81 / 0x82 with toggle `tog`; check the pattern.
@@ -299,11 +321,7 @@ void Host::run() {
     uint8_t st = h_.rd(R_STATUS);
     if (!check(att, "full-speed attach detected (STATUS=0x%02x)", st)) return;
     uint64_t resets0 = gz_.st.resets;
-    h_.wr(R_CTRL, CTRL_HOST | CTRL_VBUS_EN | CTRL_FORCE_SE0);
-    h_.delay_us(2000);
-    h_.wr(R_CTRL, CTRL_HOST | CTRL_VBUS_EN | CTRL_SOF_EN);
-    h_.delay_us(1000);
-    h_.wr(R_IRQ, 0x0f);
+    bus_reset();
     check(gz_.st.resets > resets0, "device saw the 2 ms bus reset (%llu)", (unsigned long long)gz_.st.resets);
     uint8_t fr[2];
     h_.rd_burst(R_FRAME_L, fr, 2);
@@ -497,7 +515,39 @@ void Host::run() {
     g_tog_in = g_tog_out = g_itog_in = g_itog_out = false;
     check(rc == 0 && gz_.configured(), "SET_CONFIGURATION(1) again: %s", errname(rc));
     check_in_packets(1, g_tog_in, 2, "bulk IN after reconfiguration");
-    return;
+
+    // ---- replug (vendor 0x5d): the device detaches for wValue ms after the
+    // status stage, then attaches as a fresh device; a halt must not survive
+    rc = control(0x02, 0x03, 0, 0x81, 0, nullptr, nullptr);
+    check(rc == 0, "SET_FEATURE(HALT, 0x81) before replug: %s", errname(rc));
+    rc = control(0x40, 0x5d, 2, 0, 0, nullptr, nullptr);   // 2 ms: clamped to 10 ms
+    uint64_t t0 = now();
+    bool gone = rc == 0 && wait_detach(5);
+    uint64_t t1 = now();
+    h_.wr(R_CTRL, CTRL_HOST | CTRL_VBUS_EN);   // port disabled: no SOFs
+    bool back = gone && wait_attach(40);
+    uint64_t t2 = now();
+    double off_ms = (double)(t2 - t1) / CYC_PER_MS;
+    check(rc == 0 && gone && back && off_ms > 9 && off_ms < 12,
+          "vendor 0x5d replug (wValue 2 -> 10 ms floor): %s, SE0_LONG after %.3f ms, J again after %.3f ms",
+          errname(rc), (double)(t1 - t0) / CYC_PER_MS, off_ms);
+    check(gz_.address() == 0 && !gz_.configured(), "after replug: device address %u, %s", gz_.address(),
+          gz_.configured() ? "configured" : "unconfigured");
+    resets0 = gz_.st.resets;
+    bus_reset();
+    addr_ = 0;
+    rc = get_desc(0x0100, 8, buf, &n);
+    bool en = rc == 0 && n == 8 && buf[7] == cfg_.ep0_mps;
+    rc = en ? control(0x00, 0x05, 6, 0, 0, nullptr, nullptr) : rc;
+    if (rc == 0) { addr_ = 6; h_.delay_us(200); }
+    rc = en && rc == 0 ? control(0x00, 0x09, 1, 0, 0, nullptr, nullptr) : rc;
+    g_tog_in = g_tog_out = g_itog_in = g_itog_out = false;
+    check(en && rc == 0 && gz_.st.resets > resets0 && gz_.address() == 6 && gz_.configured(),
+          "re-enumerated after replug: bus reset seen, GET_DESCRIPTOR(8), SET_ADDRESS(6), "
+          "SET_CONFIGURATION(1): %s", errname(rc));
+    rc = control(0x82, 0x00, 0, 0x81, 2, buf, &n);
+    check(rc == 0 && n == 2 && buf[0] == 0, "GET_STATUS(ep 0x81) after replug = %02x (halt cleared)", buf[0]);
+    check_in_packets(1, g_tog_in, 2, "bulk IN after replug");
 }
 
 }  // namespace

@@ -180,7 +180,7 @@ def main():
         time.sleep(0.01)
         c = h.control([0x80, 6, 0, 2, 0, 0, 255, 0], 255)
         print("config descriptor:", " ".join(f"{b:02x}" for b in c))
-        assert len(c) == 32 and c[18 + 2] == 0x81
+        assert len(c) == 46 and c[18 + 2] == 0x81 and c[32 + 2] == 0x82 and c[32 + 3] == 3
         dt = time.time() - t0
         print(f"PASS: {link.frames} SPI frames, {link.irqs} spare INT events, {link.frames / dt:.0f} frames/s")
         rc = 0

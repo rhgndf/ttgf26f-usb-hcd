@@ -63,7 +63,7 @@ cosim --relay --uctl /dev/spi-uctl --stream /dev/ttyS1   # in the guest: forward
 ```
 
 Options: `-v` logs device firmware events (SETUPs, control completions,
-STALLs, re-arm switches, resets, halts). `-v -v` adds every arm, bulk packets,
+STALLs, re-arm switches, resets, halts, replugs). `-v -v` adds every arm, data packets,
 NAK hints and every bridge frame. `-v -v -v` adds hex dumps of frames.
 `--max-ms N` stops after N ms of simulated time. `--stats-ms N` prints a stats
 line every N ms of sim time (default 1000 with `-v`): sim ms, cycles/s,
@@ -119,11 +119,23 @@ Gadget Zero identity: VID 0x0525, PID 0xa4a0, bcdUSB 2.00, bDeviceClass 0xff,
 bMaxPacketSize0 `GZ_EP0_MPS` (64, or `--ep0-mps 8`). Strings: 0 (langid
 0x0409), 1 "tt_um_rhgndf_usb_hcd cosim", 2 "Gadget Zero", 3
 "0123456789.0123456789.0123456789". One configuration (value 1, self-powered,
-2 mA) with interface 0 (class 0xff) and two endpoints: bulk IN 0x81 (64, source)
-and bulk OUT 0x01 (64, sink). The source sends 64-byte packets of zeros, or
-`(i % 64) % 63` with `--pattern 1`. This must match usbtest's `pattern=`
-module parameter. Every IN packet is 64 bytes, so use usbtest IN lengths that
-are multiples of 64, as with a real gadget zero.
+2 mA, wTotalLength 46) with interface 0 (class 0xff, altsetting 0 only) and
+four endpoints:
+
+| EP   | type      | wMaxPacketSize | bInterval | role   |
+|------|-----------|----------------|-----------|--------|
+| 0x81 | bulk      | 64             | 0         | source |
+| 0x01 | bulk      | 64             | 0         | sink   |
+| 0x82 | interrupt | 64             | 4         | source |
+| 0x02 | interrupt | 64             | 4         | sink   |
+
+usbtest's gadget zero entry (`intr=1`) picks the interrupt pair from the same
+altsetting, so tests 25/26 (interrupt write/read) run as well. Both sources
+send 64-byte packets of zeros, or `(i % 64) % 63` with `--pattern 1`. This
+must match usbtest's `pattern=` module parameter. Every IN packet is 64
+bytes, so use usbtest IN lengths that are multiples of 64, as with a real
+gadget zero. The sinks count and discard what they get (a repeated toggle is
+dropped as a retransmission).
 
 Requests:
 * GET_DESCRIPTOR: device, config index 0 (truncated to wLength, ZLP when
@@ -131,14 +143,26 @@ Requests:
   OTHER_SPEED_CONFIG, BOS, interface/endpoint descriptors, config index > 0,
   and string > 3.
 * SET_ADDRESS: written to ADDR after the status stage completes.
-* SET_CONFIGURATION 0/1 and SET_INTERFACE(0,0): reset both bulk toggles and
-  clear halts. GET_CONFIGURATION and GET_INTERFACE are supported.
-* GET_STATUS: device returns 0x0001; interface 0 and endpoints 0x00/0x80/0x81/0x01
-  are supported, with the halt bit for the bulk endpoints.
-* SET_FEATURE / CLEAR_FEATURE(ENDPOINT_HALT) on 0x81/0x01. Clearing also resets
-  the toggle. CLEAR_FEATURE(HALT) on ep0 succeeds as a no-op.
+* SET_CONFIGURATION 0/1 and SET_INTERFACE(0,0): reset all four toggles and
+  clear all halts. GET_CONFIGURATION and GET_INTERFACE are supported.
+* GET_STATUS: device returns 0x0001; interface 0 and endpoints
+  0x00/0x80/0x81/0x01/0x82/0x02 are supported, with the halt bit for the four
+  data endpoints. Other endpoints STALL.
+* SET_FEATURE / CLEAR_FEATURE(ENDPOINT_HALT) on 0x81/0x01/0x82/0x02, with the
+  same semantics for bulk and interrupt. Clearing also resets the toggle.
+  CLEAR_FEATURE(HALT) on ep0 succeeds as a no-op.
 * Vendor 0x5b (0x40, wValue=wIndex=0, wLength ≤ 4096) stores the data. Vendor
   0x5c (0xc0) returns wLength bytes of it (usbtest test 14).
+* Vendor 0x5d (0x40, wValue = ms, wIndex=0, wLength=0): **replug**. The
+  firmware completes the status stage normally, so the host's control transfer
+  succeeds. It then drops PULLUP (CTRL bit 1) for wValue ms of sim time
+  (clamped to at least 10 ms), turns PULLUP back on and behaves like a freshly
+  attached device: address 0, unconfigured, halts and toggles cleared, waiting
+  for the host's bus reset and a new enumeration. The host sees SE0 (D+ falls
+  to its pull-downs, `STATUS.SE0_LONG`, IRQ.LINE) and then J again, which
+  exercises the HCD's disconnect and connect-change path. `-v` logs
+  `replug: disconnect N ms` and `reconnect`. Example from Linux:
+  `python3 -c 'import usb.core; d=usb.core.find(idVendor=0x525, idProduct=0xa4a0); d.ctrl_transfer(0x40, 0x5d, 50, 0)'`.
 * Anything else gets STALL on EP0 (`OP=3 EP0`). The next SETUP is still
   accepted.
 
@@ -148,14 +172,28 @@ How it drives the chip (details in the header comment of `gadget.cpp`):
   the bus reset (LINE with SE0_LONG=1), and re-arms.
 * Only one operation can be armed at a time. An EP0 control stage in
   progress takes priority. Otherwise the firmware follows the token from the
-  last IRQ.NAK (TOKEN register): IN EP1 → TX EP1 (STALL if halted), OUT EP1 →
-  RX. The default is RX with ANY=1, which takes SETUP and OUT on any endpoint
-  (ANY=0 while unconfigured or while 0x01 is halted). After a completion the
-  same op is re-armed speculatively. Bulk streams therefore run without NAKs.
-* Buffer 1 permanently holds the 64-byte source packet, so each bulk IN packet
-  costs one CMD write instead of a 64-byte SPI burst. SBUF=1 only while TX EP1
-  is armed. A SETUP accepted while TX EP1 is armed lands in buffer 1. The
-  firmware reads it from there and reloads the source packet.
+  last IRQ.NAK (TOKEN register): IN EPn → TX EPn (STALL if halted), OUT EPn →
+  RX, for n = 1 (bulk) and 2 (interrupt). The default is RX with ANY=1, which
+  takes SETUP and OUT on any endpoint, so both sinks are served without a
+  switch (ANY=0 while unconfigured or while 0x01 or 0x02 is halted). After a
+  completion the same op is re-armed speculatively. Bulk streams therefore
+  run without NAKs.
+* Interrupt endpoints are periodic. A NAKed interrupt poll is retried only
+  bInterval (4) frames later, while bulk NAKs come back at once and keep
+  re-taking the single arm. Also, the NAK hint for a poll is often lost when
+  a bulk IN stream is running: the next bulk token has already overwritten
+  TOKEN when the firmware reads it. The firmware therefore remembers when 0x82
+  and 0x02 were last polled (NAKed or served). From 2.75 ms to 6 ms after
+  that, it holds the interrupt arm (TX EP2, or RX ANY for 0x02) against bulk
+  hints, waking on a timer at the window edges. A poll that comes every
+  bInterval frames is thus served even under a concurrent bulk IN stream.
+  Without bulk traffic the plain NAK hint is enough: the first poll is NAKed
+  and armed for, and its retry 4 frames later is served.
+* Buffer 1 permanently holds the 64-byte source packet for both IN endpoints,
+  so each IN packet costs one CMD write instead of a 64-byte SPI burst.
+  SBUF=1 only while TX EP1 or TX EP2 is armed. A SETUP accepted while TX EPn
+  is armed lands in buffer 1. The firmware reads it from there and reloads
+  the source packet.
 * Changing an op that is still armed: the firmware writes `CMD=0`, waits
   100 µs, then checks IRQ.DONE before touching buffers or SBUF (see the RTL
   notes below). This costs about 0.1-0.25 ms per switch, for example when the
@@ -175,9 +213,19 @@ How it drives the chip (details in the header comment of `gadget.cpp`):
   it NAKs a few times.
 * Concurrent bulk IN and bulk OUT traffic works, but every direction change
   costs a re-arm switch. Pure IN or pure OUT streams run at full speed.
+* Interrupt IN 0x82: the first poll of a URB may be NAKed (when something else
+  was armed), and the retry bInterval frames later is served. Polls that keep
+  coming every bInterval frames are served from then on. With a bulk IN
+  stream on 0x81 at the same time, about 8 of 10 interrupt polls are served
+  (selftest), and the bulk stream loses roughly a third of its packets to the
+  interrupt hold windows.
 * A STALL op covers one endpoint **number** in both directions. While 0x01
-  is halted and armed as STALL, an IN to 0x81 would also see STALL (usbtest
-  halts one endpoint at a time, so this does not matter in practice).
+  is halted and armed as STALL, an IN to 0x81 would also see STALL. The same
+  applies to 0x02 and 0x82 (usbtest halts one endpoint at a time, so this
+  does not matter in practice).
+* After vendor 0x5d the device is gone for wValue ms (at least 10). Expect a
+  disconnect, then a connect change on the port, and re-enumerate it from
+  address 0.
 * No suspend or resume. The chip cannot do host-initiated resume, so keep
   SOFs on and do not autosuspend the root hub.
 
@@ -192,7 +240,19 @@ SOF on, and then runs:
 * 8 bulk OUT and 8 bulk IN packets, with the pattern checked.
 * 0x5b/0x5c write and read-back at 100, 0, 300 and 64 bytes.
 * Halt and clear on 0x81 and 0x01, including the STALLs while halted.
-* Interleaved OUT/IN traffic, unconfigure (IN EP1 NAKs) and reconfigure.
+* Interleaved OUT/IN traffic.
+* Interrupt endpoints: the config descriptor fields of 0x82/0x02, 4 interrupt
+  OUT and 4 interrupt IN packets (pattern checked), halt and clear on 0x82 and
+  0x02 (STALL while halted, GET_STATUS, DATA0 after clearing), then 40 ms of a
+  bulk IN stream on 0x81 while 0x82 is polled every 4 frames (≥ 3 of 10 polls
+  must be served, typically 8). The same is then done for 0x02, typically 9
+  of 10 served.
+* Unconfigure (IN EP1 NAKs) and reconfigure.
+* Replug: SET_FEATURE(HALT, 0x81), then vendor 0x5d with wValue 2. The 10 ms
+  floor applies, so the host must see SE0_LONG and then J again after 9-12 ms.
+  The device must then be at address 0 and unconfigured. Bus reset,
+  re-enumeration to address 6, GET_STATUS(0x81) = 0 (the halt was cleared),
+  and 2 bulk IN packets.
 
 It also requires 0 bus contention, and it prints a PASS/FAIL line per check
 plus a summary. The exit code is 0 on pass. A run that has not finished after
@@ -201,12 +261,12 @@ test passes with `--ep0-mps 8/16/64` and `--pattern 0/1`.
 
 ```
 ==== cosim summary ====
-sim time 28.100 ms (1348798 cycles) in 0.26 s wall: 5.20 Mcycles/s = 108.3 ms of USB time per second
+sim time 128.202 ms (6153695 cycles) in 1.20 s wall: 5.12 Mcycles/s = 106.7 ms of USB time per second
 bus contention: 0 clocks with both drivers on (0 with conflicting levels)
-SPI: H 1206 transactions / 9233 bytes, D 1491 transactions / 7439 bytes
-  device: 1 resets, 43 SETUPs (35 done, 8 stalled), bulk IN 22 pkts, bulk OUT 16 pkts/1024 B (0 dup), ...
-host: 347 transactions, 180 NAKs retried, 0 SETUP retries (no handshake), 0 errors, 0 duplicate DATA dropped
-checks: 54 passed, 0 failed
+SPI: H 5043 transactions / 42106 bytes, D 7048 transactions / 30141 bytes
+  device: 2 resets, 55 SETUPs (47 done, 8 stalled), bulk IN/OUT 258/16 pkts, int IN/OUT 14/14 pkts, OUT 1920 B (0 dup), 687 NAK irqs, 43 arm switches, 9 src loads, 1 replugs, addr 6, configured
+host: 1520 transactions, 1057 NAKs retried, 2 SETUP retries (no handshake), 0 errors, 0 duplicate DATA dropped
+checks: 70 passed, 0 failed
 SELFTEST PASS
 ```
 
@@ -235,3 +295,11 @@ SET_ADDRESS, config descriptor):
   names the latest token, not necessarily the one that was NAKed.
 * IRQ.NAK is also raised when the device answers STALL (usb_sie.v:446-447,
   :453-455). The docs only say "NAKed or ignored".
+* **Fixed:** IRQ.LINE used to fire on packet traffic. The idle check
+  compared the *live* line with the reported state in the cycle in which the
+  idle counter was still at 127, so the first K of a packet after >= 2.6 us
+  of idle was reported as a settled K, and the J after the packet raised
+  IRQ.LINE again: about one spurious LINE interrupt per received packet
+  (1500 in 113 ms on D). usb_sie.v now reports the settled
+  `line_sample_dp/dm`; test_device_setup_out checks it. The firmware still
+  just re-reads STATUS on LINE, so it works with either RTL.

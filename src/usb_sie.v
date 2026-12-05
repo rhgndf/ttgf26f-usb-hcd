@@ -315,10 +315,13 @@ module usb_sie (
             end else if (line_idle_count != 7'd127) begin
                 line_idle_count <= line_idle_count + 1;
             end
+            // report the settled sample, not the live line: a packet's
+            // first K arrives while the count still reads 127
             if (line_idle_count == 7'd127 &&
-                (dp_s[1] != line_reported_dp || dm_s[1] != line_reported_dm)) begin
-                line_reported_dp <= dp_s[1];
-                line_reported_dm <= dm_s[1];
+                (line_sample_dp != line_reported_dp ||
+                 line_sample_dm != line_reported_dm)) begin
+                line_reported_dp <= line_sample_dp;
+                line_reported_dm <= line_sample_dm;
                 irq_hi[2] <= 1;
             end
 

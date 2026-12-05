@@ -17,9 +17,14 @@
 // halted). SETUPs are accepted by every armed op, so a new control transfer
 // always gets in. Interrupt endpoints are periodic: the host retries a NAKed
 // interrupt token only every bInterval frames, while bulk NAKs come back
-// within the same frame. A NAKed interrupt token is therefore held for
-// bInterval+2 frames (or until served) and wins over bulk hints, else bulk
-// traffic would always re-take the single arm before the next poll.
+// within the same frame. The firmware remembers when 0x82 / 0x02 were last
+// polled (NAKed or served) and, from bInterval - 1.25 ms to bInterval + 2 ms
+// after that, holds the interrupt arm against bulk hints (waking on a timer
+// at the window edges). Otherwise the bulk stream would re-take the single
+// arm before every poll, and a NAK hint is easily lost: TOKEN already names
+// the next bulk token when the firmware reads it.
+// Vendor request 0x5d: after its status stage, PULLUP off for wValue ms
+// (at least 10), then on again as a freshly attached device.
 //
 // Buffers: buffer 0 serves EP0 and the OUT endpoints; buffer 1 permanently
 // holds the 64-byte source packet for both IN endpoints, so an IN only costs
@@ -78,10 +83,10 @@ void GadgetZero::print_stats() const {
     auto u = [](uint64_t v) { return (unsigned long long)v; };
     fprintf(stderr, "  device: %llu resets, %llu SETUPs (%llu done, %llu stalled), bulk IN/OUT %llu/%llu pkts, "
                     "int IN/OUT %llu/%llu pkts, OUT %llu B (%llu dup), %llu NAK irqs, %llu arm switches, "
-                    "%llu src loads, addr %u%s\n",
+                    "%llu src loads, %llu replugs, addr %u%s\n",
             u(st.resets), u(st.setups), u(st.ctl_done), u(st.stalls), u(st.in_pkts[1]), u(st.out_pkts[1]),
             u(st.in_pkts[2]), u(st.out_pkts[2]), u(st.out_bytes), u(st.out_dups), u(st.naks),
-            u(st.switches), u(st.src_reloads), addr_, configured_ ? ", configured" : "");
+            u(st.switches), u(st.src_reloads), u(st.replugs), addr_, configured_ ? ", configured" : "");
 }
 
 // ------------------------------------------------------------ main loop
@@ -98,8 +103,9 @@ void GadgetZero::run() {
     reset_state();
     update_arm();
     for (;;) {
-        c_.wait_int();
-        service();
+        // also wake when an interrupt-poll window opens or closes
+        if (c_.wait_int(per_wake())) service();
+        else update_arm();
     }
 }
 
@@ -112,7 +118,6 @@ void GadgetZero::service() {
     // TOKEN/RESULT are already read: clearing DONE unfreezes TOKEN
     c_.wr(R_IRQ, irq);
     uint8_t result = r[4], token = r[5], len = r[6] & 0x7f;
-    if (cfg_.verbose >= 3) log("irq 0x%02x result 0x%02x token 0x%02x len %u", irq, result, token, len);
     bool reset = false;
     if (irq & IRQ_LINE) {
         uint8_t s = c_.rd(R_STATUS);
@@ -124,15 +129,37 @@ void GadgetZero::service() {
     } else if ((irq & IRQ_NAK) && !reset) {
         handle_nak(token);
     }
+    if (replug_ms_) replug();
     update_arm();
+}
+
+// Vendor request 0x5d: after its status stage, drop PULLUP for wValue ms,
+// then attach again as a fresh device (address 0, unconfigured, halts and
+// toggles cleared), to be reset and enumerated by the host again.
+void GadgetZero::replug() {
+    int ms = replug_ms_;
+    replug_ms_ = 0;
+    st.replugs++;
+    if (cfg_.verbose) log("replug: disconnect %d ms", ms);
+    c_.wr(R_CMD, 0);
+    armed_ = false;
+    c_.wr(R_CTRL, 0x00);              // PULLUP off: the host's pull-downs give SE0
+    c_.delay_us(ms * 1000.0);
+    c_.wr(R_ADDR, 0);
+    reset_state();
+    c_.wr(R_IRQ, 0x0f);               // drop what was latched while detached
+    c_.wr(R_CTRL, CTRL_PULLUP);
+    if (cfg_.verbose) log("reconnect");
 }
 
 void GadgetZero::reset_state() {
     addr_ = 0;
     pending_addr_ = -1;
+    pending_replug_ms_ = replug_ms_ = 0;
     configured_ = false;
     for (int e = 0; e < NEP; e++) halt_in_[e] = halt_out_[e] = tog_in_[e] = tog_out_[e] = false;
-    hint_ = per_hint_ = 0;
+    hint_ = 0;
+    per_seen_[0] = per_seen_[1] = 0;
     stage_ = IDLE;
     ctl_gen_++;
 }
@@ -156,7 +183,7 @@ void GadgetZero::handle_done(uint8_t result, uint8_t token, uint8_t len) {
         if (ep == 0) {
             ep0_out(len, d1);
         } else if (ep < NEP) {   // sinks 0x01 / 0x02: count and discard
-            if ((uint8_t)token == per_hint_) per_hint_ = 0;   // interrupt poll served
+            if (ep == 2) per_mark(1);   // interrupt poll served
             if (d1 == tog_out_[ep]) {
                 tog_out_[ep] = !tog_out_[ep];
                 st.out_pkts[ep]++;
@@ -174,7 +201,7 @@ void GadgetZero::handle_done(uint8_t result, uint8_t token, uint8_t len) {
         if (ep == 0) {
             ep0_in_done();
         } else if (ep < NEP) {   // sources 0x81 / 0x82
-            if ((uint8_t)token == per_hint_) per_hint_ = 0;
+            if (ep == 2) per_mark(0);
             if (cfg_.verbose >= 2) log("IN EP%u 64 bytes DATA%d sent", ep, tog_in_[ep]);
             tog_in_[ep] = !tog_in_[ep];
             st.in_pkts[ep]++;
@@ -204,12 +231,41 @@ void GadgetZero::handle_nak(uint8_t token) {
     }
     if (cfg_.verbose >= 2 && token != hint_) log("NAK hint %s EP%u", pid == PID_IN ? "IN" : "OUT", ep);
     hint_ = token;
-    // interrupt: the next retry comes only bInterval frames later, so hold
-    // this arm (a halted endpoint is not held: STALL never completes)
-    if (ep == 2 && configured_ && !(pid == PID_IN ? halt_in_[2] : halt_out_[2])) {
-        per_hint_ = token;
-        per_until_ = c_.sim.cycle + (INT_INTERVAL + 2) * CYC_PER_MS;
+    if (ep == 2) per_mark(pid == PID_IN ? 0 : 1);
+}
+
+// Interrupt endpoints are polled once per bInterval frames, and a NAKed poll
+// is retried only bInterval frames later. A NAK hint can be lost when another
+// token follows before TOKEN is read (e.g. a bulk IN stream on the armed
+// endpoint), so the firmware also remembers when each interrupt endpoint was
+// last polled and holds its arm while the next poll is due.
+void GadgetZero::per_mark(int dir) {
+    per_seen_[dir] = c_.sim.cycle ? c_.sim.cycle : 1;
+}
+
+int GadgetZero::per_due() const {
+    if (!configured_) return -1;
+    int best = -1;
+    for (int d = 0; d < 2; d++) {
+        uint64_t s = per_seen_[d];
+        if (!s || (d == 0 ? halt_in_[2] : halt_out_[2])) continue;
+        uint64_t now = c_.sim.cycle;
+        if (now < s + PER_OPEN || now >= s + PER_CLOSE) continue;
+        if (best < 0 || s < per_seen_[best]) best = d;   // the longer-waiting one
     }
+    return best;
+}
+
+uint64_t GadgetZero::per_wake() const {
+    if (!configured_) return UINT64_MAX;
+    uint64_t now = c_.sim.cycle, t = UINT64_MAX;
+    for (int d = 0; d < 2; d++) {
+        uint64_t s = per_seen_[d];
+        if (!s) continue;
+        uint64_t e = now < s + PER_OPEN ? s + PER_OPEN : now < s + PER_CLOSE ? s + PER_CLOSE : 0;
+        if (e && e - now < t) t = e - now;
+    }
+    return t;
 }
 
 // ------------------------------------------------------------ EP0
@@ -230,6 +286,7 @@ void GadgetZero::on_setup(uint8_t len) {
     st.setups++;
     stage_ = IDLE;
     pending_addr_ = -1;
+    pending_replug_ms_ = 0;
     ctl_gen_++;
     const uint8_t* s = setup_;
     uint16_t wv = s[2] | (s[3] << 8), wi = s[4] | (s[5] << 8), wl = s[6] | (s[7] << 8);
@@ -329,7 +386,7 @@ bool GadgetZero::std_request(const uint8_t* s, std::vector<uint8_t>& resp) {
         if (in || rcpt || wl || wv > 1) return false;
         configured_ = wv == 1;
         for (int e = 0; e < NEP; e++) halt_in_[e] = halt_out_[e] = tog_in_[e] = tog_out_[e] = false;
-        per_hint_ = 0;
+        per_seen_[0] = per_seen_[1] = 0;
         if (cfg_.verbose) log("SET_CONFIGURATION(%u)", wv);
         return true;
     case 0x0a:   // GET_INTERFACE
@@ -347,6 +404,11 @@ bool GadgetZero::std_request(const uint8_t* s, std::vector<uint8_t>& resp) {
 
 bool GadgetZero::vendor_request(const uint8_t* s, std::vector<uint8_t>& resp) {
     uint16_t wv = s[2] | (s[3] << 8), wi = s[4] | (s[5] << 8), wl = s[6] | (s[7] << 8);
+    if (s[1] == 0x5d && s[0] == 0x40) {              // replug after the status stage
+        if (wi || wl) return false;
+        pending_replug_ms_ = std::max<int>(wv, REPLUG_MIN_MS);
+        return true;
+    }
     if (wv || wi || wl > vend_buf_.size()) return false;
     if (s[1] == 0x5b && s[0] == 0x40) return true;   // control OUT: data stage fills vend_buf_
     if (s[1] == 0x5c && s[0] == 0xc0) {              // control IN: return the buffer
@@ -403,6 +465,8 @@ void GadgetZero::ep0_in_done() {
             pending_addr_ = -1;
             if (cfg_.verbose) log("address %u", addr_);
         }
+        replug_ms_ = pending_replug_ms_;
+        pending_replug_ms_ = 0;
         st.ctl_done++;
         if (cfg_.verbose) log("control write done");
         stage_ = IDLE;
@@ -442,9 +506,11 @@ GadgetZero::Arm GadgetZero::want() const {
     default:
         break;
     }
-    // a NAKed interrupt poll is held (it is retried only bInterval frames
-    // later) and beats bulk hints; otherwise follow the last NAKed token
-    uint8_t h = (per_hint_ && c_.sim.cycle < per_until_) ? per_hint_ : hint_;
+    // an interrupt poll that is due is held and beats bulk hints; otherwise
+    // follow the last NAKed token
+    uint8_t h = hint_;
+    int due = per_due();
+    if (due >= 0) h = (uint8_t)((due == 0 ? PID_IN : PID_OUT) << 4 | 2);
     uint8_t pid = h >> 4, ep = h & 0x0f;
     if (configured_ && ep >= 1 && ep < NEP) {
         if (pid == PID_IN) {
