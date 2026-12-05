@@ -12,7 +12,8 @@ mkdir -p "$ROOT"/bin "$ROOT"/proc "$ROOT"/sys "$ROOT"/dev "$ROOT"/mods "$ROOT"/t
 cp "$(command -v busybox)" "$ROOT"/bin/busybox
 cp "$MODS"/spi-uctl.ko "$MODS"/ttusb-hcd.ko "$ROOT"/mods/
 cp "$KDIR"/drivers/usb/misc/usbtest.ko "$ROOT"/mods/
-gcc -static -O2 -o "$ROOT"/bin/testusb "$KDIR"/tools/usb/testusb.c -lpthread
+SRC=$KDIR; [ -d "$KDIR"/source ] && SRC=$KDIR/source	# O= build dir
+gcc -static -O2 -o "$ROOT"/bin/testusb "$SRC"/tools/usb/testusb.c -lpthread
 [ -n "$COSIM" ] && cp "$COSIM" "$ROOT"/bin/cosim
 cp "$SCRIPT" "$ROOT"/test.sh
 chmod +x "$ROOT"/test.sh
