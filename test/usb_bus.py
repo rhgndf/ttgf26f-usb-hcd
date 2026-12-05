@@ -52,6 +52,10 @@ def token_fields(pkt):
     return token & 0x7F, token >> 7
 
 
+def handshake_bytes(pid):
+    return [0x80, pid_byte(pid)]
+
+
 def data_bytes(pid, payload):
     c16 = crc16(payload)
     return [0x80, pid_byte(pid), *payload, c16 & 0xFF, c16 >> 8]

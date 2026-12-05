@@ -5,9 +5,6 @@ from cocotb.triggers import ClockCycles, RisingEdge, Timer
 
 import usb_bus
 
-CLK_NS = 20.833333
-
-
 async def wait_ns(ns):
     await Timer(ns, unit="ns")
 
@@ -107,22 +104,64 @@ async def i2c_read_byte(dut, ack):
     return value
 
 
-@cocotb.test()
-async def test_register_interfaces(dut):
-    dut._log.info("48 MHz clock, reset and register-interface checks")
+async def _tb_init(dut, ctrl=None, addr=0, pullup=True):
+    """Clock, reset and line model; with ctrl, also write CTRL, enable and
+    clear all IRQs and set ADDR."""
     cocotb.start_soon(Clock(dut.clk, 20834, unit="ps").start())
     dut.ena.value = 1
     dut.rst_n.value = 0
     dut.ui_in.value = 0x4c  # CS_N, SCL, VBUS
-    dut.model_in.value = 0x11  # external SDA released; full-speed idle pullup via model
+    dut.model_in.value = 0x11  # external SDA released
     dut.model_usb_oe.value = 0
     dut.model_usb_dp.value = 0
     dut.model_usb_dm.value = 0
-    dut.model_fs_pullup.value = 1
+    dut.model_fs_pullup.value = 1 if pullup else 0
     dut.model_ls_pullup.value = 0
     await ClockCycles(dut.clk, 8)
     dut.rst_n.value = 1
     await ClockCycles(dut.clk, 16)
+    if ctrl is not None:
+        await spi_write(dut, 1, [ctrl])
+        await spi_write(dut, 4, [0x0f])
+        await spi_write(dut, 3, [0x0f])
+        await spi_write(dut, 5, [addr])
+
+
+async def _wait_done(dut, polls=3000):
+    for _ in range(polls):
+        await ClockCycles(dut.clk, 10)
+        if not ((await spi_read(dut, 2, 1))[0] & 0x08):
+            return True
+    return False
+
+
+def _payload(n, seed=0):
+    return [(seed + i) & 0xFF for i in range(n)]
+
+
+async def _fill_buffer(dut, data, hbuf=None):
+    """Write data into the host buffer one SPI transaction per byte (each
+    DATA write advances the host pointer), then set LEN, which rewinds it."""
+    if hbuf is not None:
+        await spi_write(dut, 0x0E, [hbuf])
+    await spi_write(dut, 9, [0])
+    for b in data:
+        await spi_write(dut, 0x0A, [b])
+    await spi_write(dut, 9, [len(data)])
+
+
+async def _expect(dut, pid, **kw):
+    """Receive the DUT's next packet and check its PID."""
+    pkt = await usb_bus.recv_packet(dut, **kw)
+    assert pkt is not None and pkt[0] == usb_bus.pid_byte(pid), \
+        f"expected PID {pid:#x}, got {pkt}"
+    return pkt
+
+
+@cocotb.test()
+async def test_register_interfaces(dut):
+    dut._log.info("48 MHz clock, reset and register-interface checks")
+    await _tb_init(dut)
 
     assert await spi_read(dut, 0, 1) == [0x5b]
     # device mode at reset: D- pull-down pin released
@@ -169,23 +208,7 @@ async def test_register_interfaces(dut):
 @cocotb.test()
 async def test_host_in_and_timeout(dut):
     """Host IN transaction with a model device, plus the no-response path."""
-    cocotb.start_soon(Clock(dut.clk, 20834, unit="ps").start())
-    dut.ena.value = 1
-    dut.rst_n.value = 0
-    dut.ui_in.value = 0x4c
-    dut.model_in.value = 0x11
-    dut.model_usb_oe.value = 0
-    dut.model_fs_pullup.value = 1
-    dut.model_ls_pullup.value = 0
-    await ClockCycles(dut.clk, 8)
-    dut.rst_n.value = 1
-    await ClockCycles(dut.clk, 16)
-
-    # host mode, IRQs enabled
-    await spi_write(dut, 1, [0x01])
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x01)
 
     payload = [0x12, 0x34, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06]
 
@@ -196,20 +219,14 @@ async def test_host_in_and_timeout(dut):
         assert pkt[0] == usb_bus.pid_byte(0x9)
         await ClockCycles(dut.clk, 10)
         await usb_bus.send_packet(dut, usb_bus.data_bytes(0xB, payload))
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"no ACK {pkt}"
+        pkt = await _expect(dut, 0x2)
 
     # recv_packet must be armed before CMD: TX starts ~5 clk after the
     # command byte commits, inside this SPI write's trailing CS high time.
     resp = cocotb.start_soon(responder())
     await spi_write(dut, 6, [0x60])
-    await ClockCycles(dut.clk, 4)
-    for _ in range(3000):
-        await ClockCycles(dut.clk, 20)
-        status = (await spi_read(dut, 2, 1))[0]
-        if not (status & 0x08):
-            break
     await resp
+    assert await _wait_done(dut)
     result = (await spi_read(dut, 7, 1))[0]
     assert result & 0x0f == 0xB, f"RESULT {result:#x}"
     assert (result >> 7) & 1 == 1
@@ -218,13 +235,7 @@ async def test_host_in_and_timeout(dut):
 
     # No response at all -> TIMEOUT error code 1.
     await spi_write(dut, 6, [0x60])
-    timed_out = False
-    for _ in range(3000):
-        await ClockCycles(dut.clk, 10)
-        if not ((await spi_read(dut, 2, 1))[0] & 0x08):
-            timed_out = True
-            break
-    assert timed_out
+    assert await _wait_done(dut)
     result = (await spi_read(dut, 7, 1))[0]
     assert (result >> 4) & 7 == 1, f"TIMEOUT result {result:#x}"
 
@@ -234,17 +245,7 @@ async def test_host_in_and_timeout(dut):
 @cocotb.test()
 async def test_device_setup_out(dut):
     """Device mode: model host sends SETUP + DATA0, DUT must ACK."""
-    cocotb.start_soon(Clock(dut.clk, 20834, unit="ps").start())
-    dut.ena.value = 1
-    dut.rst_n.value = 0
-    dut.ui_in.value = 0x4c
-    dut.model_in.value = 0x11
-    dut.model_usb_oe.value = 0
-    dut.model_fs_pullup.value = 1
-    dut.model_ls_pullup.value = 0
-    await ClockCycles(dut.clk, 8)
-    dut.rst_n.value = 1
-    await ClockCycles(dut.clk, 16)
+    await _tb_init(dut)
 
     await spi_write(dut, 1, [0x02])       # device, pullup (connect)
     await spi_write(dut, 4, [0x0f])
@@ -256,13 +257,9 @@ async def test_device_setup_out(dut):
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0xD, 0, 0))
     await ClockCycles(dut.clk, 6)
     await usb_bus.send_packet(dut, usb_bus.data_bytes(0x3, setup_data))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"no ACK {pkt}"
+    await _expect(dut, 0x2)
 
-    for _ in range(400):
-        await ClockCycles(dut.clk, 10)
-        if not ((await spi_read(dut, 2, 1))[0] & 0x08):
-            break
+    assert await _wait_done(dut)
     result = (await spi_read(dut, 7, 1))[0]
     assert result & 0x0f == 0xD, f"RESULT {result:#x}"
     assert (await spi_read(dut, 8, 1))[0] == 0xD0
@@ -271,44 +268,16 @@ async def test_device_setup_out(dut):
     assert int(dut.contention_count.value) == 0
 
 
-async def _tb_init(dut, host=True, pullup=True):
-    cocotb.start_soon(Clock(dut.clk, 20834, unit="ps").start())
-    dut.ena.value = 1
-    dut.rst_n.value = 0
-    dut.ui_in.value = 0x4c
-    dut.model_in.value = 0x11
-    dut.model_usb_oe.value = 0
-    dut.model_fs_pullup.value = 1 if pullup else 0
-    dut.model_ls_pullup.value = 0
-    await ClockCycles(dut.clk, 8)
-    dut.rst_n.value = 1
-    await ClockCycles(dut.clk, 16)
-
-
-async def _wait_done(dut, polls=3000):
-    for _ in range(polls):
-        await ClockCycles(dut.clk, 10)
-        if not ((await spi_read(dut, 2, 1))[0] & 0x08):
-            return True
-    return False
-
-
 @cocotb.test()
 async def test_host_setup_handshakes(dut):
     """Host SETUP: model ACKs, NAKs, STALLs or stays silent."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x01])
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x01)
     await spi_write(dut, 0x0A, [0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44])
     await spi_write(dut, 9, [8])
 
     async def responder(handshake):
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xD), f"bad SETUP token {pkt}"
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x3), f"bad DATA0 {pkt}"
+        pkt = await _expect(dut, 0xD)
+        pkt = await _expect(dut, 0x3)
         assert pkt[1:-2] == [0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44]
         if handshake is not None:
             await ClockCycles(dut.clk, 10)
@@ -348,15 +317,10 @@ async def test_host_setup_handshakes(dut):
 @cocotb.test()
 async def test_host_in_error_paths(dut):
     """Host IN: bad CRC -> BAD, >64 bytes -> OVERFLOW, zero length OK."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x01])
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x01)
 
     async def responder(packet):
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x9)
+        await _expect(dut, 0x9)
         await ClockCycles(dut.clk, 10)
         if packet is not None:
             await usb_bus.send_packet(dut, packet)
@@ -383,12 +347,10 @@ async def test_host_in_error_paths(dut):
 
     # zero-length DATA1 -> ACK, LEN 0
     async def responder0():
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x9)
+        await _expect(dut, 0x9)
         await ClockCycles(dut.clk, 10)
         await usb_bus.send_packet(dut, usb_bus.data_bytes(0xB, []))
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"no ACK {pkt}"
+        await _expect(dut, 0x2)
     resp = cocotb.start_soon(responder0())
     await spi_write(dut, 6, [0x60])
     await resp
@@ -403,11 +365,7 @@ async def test_host_in_error_paths(dut):
 @cocotb.test()
 async def test_host_sof(dut):
     """Host SOF: two SOFs ~48000 clk apart with valid CRC5, frame++."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x05])  # HOST | SOF_EN
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x05)
 
     pkt1 = await usb_bus.recv_packet(dut)
     assert pkt1 is not None and len(pkt1) == 3 and pkt1[0] == usb_bus.pid_byte(0x5), f"no SOF {pkt1}"
@@ -456,16 +414,11 @@ async def test_host_attach_detect(dut):
 async def test_device_in_and_control(dut):
     """Device: IN unarmed->NAK, armed->DATA1+ACK->DONE, no-ACK resend,
     STALL, wrong-EP OUT NAK, other-addr ignored, SOF->FRAME."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x02])
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x02)
 
     # IN with nothing armed -> NAK + NAK irq
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 0))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xA), f"expected NAK {pkt}"
+    pkt = await _expect(dut, 0xA)
     assert (await spi_read(dut, 3, 1))[0] & 0x08
     await spi_write(dut, 3, [0x0f])
 
@@ -474,11 +427,10 @@ async def test_device_in_and_control(dut):
     await spi_write(dut, 9, [8])
     await spi_write(dut, 6, [0x60])  # op=2 IN armed, DATA1
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 0))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xB), f"expected DATA1 {pkt}"
+    pkt = await _expect(dut, 0xB)
     assert pkt[1:-2] == [0xde, 0xad, 0xbe, 0xef, 0x01, 0x02, 0x03, 0x04]
     await ClockCycles(dut.clk, 10)
-    await usb_bus.send_packet(dut, [0x80, usb_bus.pid_byte(0x2)])
+    await usb_bus.send_packet(dut, usb_bus.handshake_bytes(0x2))
     assert await _wait_done(dut)
     assert (await spi_read(dut, 3, 1))[0] & 0x01
     await spi_write(dut, 3, [0x0f])
@@ -488,22 +440,19 @@ async def test_device_in_and_control(dut):
     await spi_write(dut, 9, [8])
     await spi_write(dut, 6, [0x60])
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 0))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xB)
+    pkt = await _expect(dut, 0xB)
     # no ACK: a following IN gets the data packet again
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 0))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xB), f"expected resend {pkt}"
+    pkt = await _expect(dut, 0xB)
     await ClockCycles(dut.clk, 10)
-    await usb_bus.send_packet(dut, [0x80, usb_bus.pid_byte(0x2)])
+    await usb_bus.send_packet(dut, usb_bus.handshake_bytes(0x2))
     assert await _wait_done(dut)
     await spi_write(dut, 3, [0x0f])
 
     # STALL armed -> IN gets STALL
     await spi_write(dut, 6, [0x30])  # op=3 STALL ep0
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 0))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xE), f"expected STALL {pkt}"
+    pkt = await _expect(dut, 0xE)
     await spi_write(dut, 3, [0x0f])
 
     # RX armed on EP0, OUT token to EP1 -> NAK (must wait for data EOP)
@@ -511,8 +460,7 @@ async def test_device_in_and_control(dut):
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x1, 0, 1))
     await ClockCycles(dut.clk, 6)
     await usb_bus.send_packet(dut, usb_bus.data_bytes(0x3, [1, 2]))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xA), f"expected NAK {pkt}"
+    pkt = await _expect(dut, 0xA)
     await spi_write(dut, 3, [0x0f])
 
     # token to another address -> ignored entirely
@@ -535,33 +483,21 @@ async def test_device_in_and_control(dut):
 async def test_buffer_lengths(dut):
     """64-byte packet buffer: length sweep 0/1/8/63/64 for host OUT/IN and
     device OUT/IN, plus pointer wrap after a full-buffer transfer."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x01])
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x01)
 
-    def payload(n, seed=0):
-        return [(seed + i) & 0xFF for i in range(n)]
 
     # ---------- host OUT: DUT transmits buffer ----------
     async def host_out(n):
-        data = payload(n)
-        # fill buffer: DATA writes do not move the pointer; write LEN last
-        await spi_write(dut, 9, [0])
-        for b in data:
-            await spi_write(dut, 0x0A, [b])
-        await spi_write(dut, 9, [n])
+        data = _payload(n)
+        await _fill_buffer(dut, data)
 
         async def responder():
-            pkt = await usb_bus.recv_packet(dut)
-            assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x1), f"OUT token {pkt}"
-            pkt = await usb_bus.recv_packet(dut)
-            assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x3), f"DATA0 {pkt}"
+            pkt = await _expect(dut, 0x1)
+            pkt = await _expect(dut, 0x3)
             assert pkt[1:-2] == data, f"payload len {n}"
             assert pkt[-2:] == list(usb_bus.data_bytes(0x3, data)[-2:]), "CRC16"
             await ClockCycles(dut.clk, 10)
-            await usb_bus.send_packet(dut, [0x80, usb_bus.pid_byte(0x2)])
+            await usb_bus.send_packet(dut, usb_bus.handshake_bytes(0x2))
         resp = cocotb.start_soon(responder())
         await spi_write(dut, 6, [0x10])  # OUT op=1, DATA0
         await resp
@@ -584,21 +520,19 @@ async def test_buffer_lengths(dut):
 
     # ---------- host IN: model sends, DUT buffers ----------
     async def host_in(n):
-        data = payload(n, seed=0x40 + n)
+        data = _payload(n, seed=0x40 + n)
 
         async def responder():
-            pkt = await usb_bus.recv_packet(dut)
-            assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x9)
+            await _expect(dut, 0x9)
             await ClockCycles(dut.clk, 10)
             await usb_bus.send_packet(dut, usb_bus.data_bytes(0xB, data))
-            pkt = await usb_bus.recv_packet(dut)
-            assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"no ACK len {n} {pkt}"
+            await _expect(dut, 0x2)
         resp = cocotb.start_soon(responder())
         await spi_write(dut, 6, [0x60])  # IN
         await resp
         assert await _wait_done(dut)
         assert (await spi_read(dut, 9, 1))[0] == n
-        # pointer was cleared by the SIE before receiving; read back
+        # the SIE's LEN write rewound the host pointer; read back
         assert await spi_read(dut, 0x0A, n) == data
 
     for n in (0, 1, 8, 63, 64):
@@ -611,24 +545,17 @@ async def test_buffer_lengths(dut):
 async def test_device_buffer_lengths(dut):
     """Device mode: SETUP/OUT receive and IN transmit at lengths up to 64,
     and pointer wrap back to 0 between transfers."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x02])
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x02)
 
-    def payload(n, seed=0):
-        return [(seed + i) & 0xFF for i in range(n)]
 
     # ---------- device OUT receive ----------
     async def dev_out(n):
-        data = payload(n, seed=n)
+        data = _payload(n, seed=n)
         await spi_write(dut, 6, [0x10])  # RX arm ep0
         await usb_bus.send_packet(dut, usb_bus.token_bytes(0x1, 0, 0))
         await ClockCycles(dut.clk, 6)
         await usb_bus.send_packet(dut, usb_bus.data_bytes(0x3, data))
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"no ACK len {n} {pkt}"
+        await _expect(dut, 0x2)
         assert await _wait_done(dut)
         assert (await spi_read(dut, 9, 1))[0] == n
         assert await spi_read(dut, 0x0A, n) == data
@@ -638,19 +565,15 @@ async def test_device_buffer_lengths(dut):
 
     # ---------- device IN transmit ----------
     async def dev_in(n):
-        data = payload(n, seed=0xA0 + n)
-        await spi_write(dut, 9, [0])
-        for b in data:
-            await spi_write(dut, 0x0A, [b])
-        await spi_write(dut, 9, [n])
+        data = _payload(n, seed=0xA0 + n)
+        await _fill_buffer(dut, data)
         await spi_write(dut, 6, [0x60])  # TX arm, DATA1
         await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 0))
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xB), f"no DATA1 len {n} {pkt}"
+        pkt = await _expect(dut, 0xB)
         assert pkt[1:-2] == data, f"device TX payload len {n}"
         assert pkt[-2:] == list(usb_bus.data_bytes(0xB, data)[-2:]), "CRC16"
         await ClockCycles(dut.clk, 10)
-        await usb_bus.send_packet(dut, [0x80, usb_bus.pid_byte(0x2)])
+        await usb_bus.send_packet(dut, usb_bus.handshake_bytes(0x2))
         assert await _wait_done(dut)
 
     for n in (0, 1, 8, 63, 64):
@@ -664,13 +587,12 @@ async def test_device_buffer_lengths(dut):
     await spi_write(dut, 6, [0x10])
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x1, 0, 0))
     await ClockCycles(dut.clk, 6)
-    await usb_bus.send_packet(dut, usb_bus.data_bytes(0x3, payload(65)))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"no ACK on 65B {pkt}"
+    await usb_bus.send_packet(dut, usb_bus.data_bytes(0x3, _payload(65)))
+    await _expect(dut, 0x2)
     assert await _wait_done(dut)
     # existing behavior: first 64 bytes land in the buffer, LEN reports actual count
     assert (await spi_read(dut, 9, 1))[0] == 65
-    assert await spi_read(dut, 0x0A, 64) == payload(64)
+    assert await spi_read(dut, 0x0A, 64) == _payload(64)
 
     assert int(dut.contention_count.value) == 0
 
@@ -706,31 +628,17 @@ async def _hpend_monitor(dut, counter, arm):
 async def test_double_buffer(dut):
     """Two 64-byte buffers: per-buffer host OUT, concurrent host/SIE access,
     AUTO_SWAP, device RX concurrency, and write-port collision coverage."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x01])
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x01)
 
-    def payload(n, seed=0):
-        return [(seed + i) & 0xFF for i in range(n)]
 
-    async def fill_buffer(hbuf, data):
-        await spi_write(dut, 0x0E, [hbuf])
-        await spi_write(dut, 9, [0])
-        for b in data:
-            await spi_write(dut, 0x0A, [b])
-        await spi_write(dut, 9, [len(data)])
 
     async def host_out(sbuf, data):
         async def responder():
-            pkt = await usb_bus.recv_packet(dut)
-            assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x1), f"OUT token {pkt}"
-            pkt = await usb_bus.recv_packet(dut)
-            assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x3), f"DATA {pkt}"
+            pkt = await _expect(dut, 0x1)
+            pkt = await _expect(dut, 0x3)
             assert pkt[1:-2] == data, f"payload sbuf {sbuf}"
             await ClockCycles(dut.clk, 10)
-            await usb_bus.send_packet(dut, [0x80, usb_bus.pid_byte(0x2)])
+            await usb_bus.send_packet(dut, usb_bus.handshake_bytes(0x2))
         resp = cocotb.start_soon(responder())
         await spi_write(dut, 0x0D, [sbuf << 1])
         await spi_write(dut, 6, [0x10])
@@ -739,27 +647,26 @@ async def test_double_buffer(dut):
         assert ((await spi_read(dut, 7, 1))[0] & 0x0f) == 0x2
 
     # host OUT per buffer: A through SBUF=0 then B through SBUF=1
-    a = payload(64, 0x10)
-    b = payload(64, 0x80)
-    await fill_buffer(0, a)
-    await fill_buffer(1, b)
+    a = _payload(64, 0x10)
+    b = _payload(64, 0x80)
+    await _fill_buffer(dut, a, hbuf=0)
+    await _fill_buffer(dut, b, hbuf=1)
     await host_out(0, a)
     await host_out(1, b)
 
     # host concurrency: 64B OUT of buffer 0 while SPI writes buffer 1
-    await fill_buffer(0, a)
+    await _fill_buffer(dut, a, hbuf=0)
 
     async def out_and_ack():
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x1)
+        pkt = await _expect(dut, 0x1)
         pkt = await usb_bus.recv_packet(dut)
         assert pkt is not None and pkt[1:-2] == a
         await ClockCycles(dut.clk, 10)
-        await usb_bus.send_packet(dut, [0x80, usb_bus.pid_byte(0x2)])
+        await usb_bus.send_packet(dut, usb_bus.handshake_bytes(0x2))
     resp = cocotb.start_soon(out_and_ack())
     await spi_write(dut, 0x0D, [0x00])
     await spi_write(dut, 6, [0x10])
-    new1 = payload(64, 0x40)
+    new1 = _payload(64, 0x40)
     await spi_write(dut, 0x0E, [1])
     await spi_write(dut, 9, [0])
     for bb in new1:
@@ -773,16 +680,14 @@ async def test_double_buffer(dut):
 
     # AUTO_SWAP: two ACKed host INs land in buffer 0 then buffer 1
     await spi_write(dut, 0x0D, [0x04])  # SBUF=0, AUTO_SWAP
-    d0 = payload(8, 0x21)
-    d1 = payload(8, 0x55)
+    d0 = _payload(8, 0x21)
+    d1 = _payload(8, 0x55)
 
     async def in_responder(data):
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x9)
+        await _expect(dut, 0x9)
         await ClockCycles(dut.clk, 10)
         await usb_bus.send_packet(dut, usb_bus.data_bytes(0xB, data))
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"no ACK {pkt}"
+        await _expect(dut, 0x2)
 
     resp = cocotb.start_soon(in_responder(d0))
     await spi_write(dut, 6, [0x60])
@@ -798,10 +703,9 @@ async def test_double_buffer(dut):
 
     # a NAKed IN must not toggle SBUF
     async def nak_responder():
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x9)
+        await _expect(dut, 0x9)
         await ClockCycles(dut.clk, 10)
-        await usb_bus.send_packet(dut, [0x80, usb_bus.pid_byte(0xA)])
+        await usb_bus.send_packet(dut, usb_bus.handshake_bytes(0xA))
     resp = cocotb.start_soon(nak_responder())
     await spi_write(dut, 6, [0x60])
     await resp
@@ -824,19 +728,18 @@ async def test_double_buffer(dut):
     collisions = [0, [0, 0]]
     arm = [0]
     mon = cocotb.start_soon(_hpend_monitor(dut, collisions, arm))
-    dev = payload(64, 0x30)
+    dev = _payload(64, 0x30)
 
     async def write_buf1():
         await spi_write(dut, 0x0E, [1])
         await spi_write(dut, 9, [0])
-        for bb in payload(64, 0x60):
+        for bb in _payload(64, 0x60):
             await spi_write(dut, 0x0A, [bb])
     writer = cocotb.start_soon(write_buf1())
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x1, 0, 0))
     await ClockCycles(dut.clk, 6)
     await usb_bus.send_packet(dut, usb_bus.data_bytes(0x3, dev))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"no ACK {pkt}"
+    await _expect(dut, 0x2)
     await writer
     assert await _wait_done(dut)
 
@@ -845,7 +748,7 @@ async def test_double_buffer(dut):
     assert await spi_read(dut, 0x0A, 64) == dev
     await spi_write(dut, 0x0E, [1])
     await spi_write(dut, 9, [0])
-    assert await spi_read(dut, 0x0A, 64) == payload(64, 0x60)
+    assert await spi_read(dut, 0x0A, 64) == _payload(64, 0x60)
 
     # directed collision sweep if concurrent writes never hit the pending
     # reg: keep firing 64-byte OUTs while bursting DATA writes, offset stepped
@@ -859,9 +762,8 @@ async def test_double_buffer(dut):
                 await spi_write(dut, 0x0A, [0x5A] * 48)
             arm[0] = 1
             pk = cocotb.start_soon(burst())
-            await usb_bus.send_packet(dut, usb_bus.data_bytes(0x3, payload(64, off)))
-            pkt = await usb_bus.recv_packet(dut)
-            assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"sweep ACK {pkt}"
+            await usb_bus.send_packet(dut, usb_bus.data_bytes(0x3, _payload(64, off)))
+            await _expect(dut, 0x2)
             pk.cancel()
             await _wait_done(dut)
             if collisions[0]:
@@ -877,23 +779,15 @@ async def test_double_buffer(dut):
 async def test_iso(dut):
     """Isochronous transfers: host iso OUT/IN and device iso OUT/IN carry no
     handshake; other endpoints still NAK."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x01])
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x01)
 
     data = [0x10 + i for i in range(8)]
-    await spi_write(dut, 9, [0])
-    for b in data:
-        await spi_write(dut, 0x0A, [b])
-    await spi_write(dut, 9, [8])
+    await _fill_buffer(dut, data)
     await spi_write(dut, 0x0D, [0x08])  # ISO
 
     # ---- host iso OUT: completes after DATA tx, no handshake ----
     async def watch_out():
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x1)
+        pkt = await _expect(dut, 0x1)
         pkt = await usb_bus.recv_packet(dut)
         assert pkt is not None and pkt[1:-2] == data
         none = await usb_bus.recv_packet(dut, limit_cycles=60)
@@ -906,8 +800,7 @@ async def test_iso(dut):
 
     # ---- host iso IN: data stored, no ACK ----
     async def in_resp():
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x9)
+        await _expect(dut, 0x9)
         await ClockCycles(dut.clk, 10)
         await usb_bus.send_packet(dut, usb_bus.data_bytes(0xB, data))
         none = await usb_bus.recv_packet(dut, limit_cycles=60)
@@ -934,22 +827,17 @@ async def test_iso(dut):
 
     # ---- device iso IN on armed EP1: data sent, done without ACK ----
     d2 = [0xa0 + i for i in range(8)]
-    await spi_write(dut, 9, [0])
-    for b in d2:
-        await spi_write(dut, 0x0A, [b])
-    await spi_write(dut, 9, [8])
+    await _fill_buffer(dut, d2)
     await spi_write(dut, 6, [0x61])      # arm TX EP1, DATA1
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 1))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xB), f"no iso DATA {pkt}"
+    pkt = await _expect(dut, 0xB)
     assert pkt[1:-2] == d2
     assert await _wait_done(dut)
     assert ((await spi_read(dut, 7, 1))[0] & 0x0f) == 0x9
 
     # ---- other endpoints: IN to EP0 still NAKs ----
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 0))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xA), f"expected NAK {pkt}"
+    pkt = await _expect(dut, 0xA)
 
     assert int(dut.contention_count.value) == 0
 
@@ -959,14 +847,9 @@ async def test_cmd_pending(dut):
     """CMD issued inside the SOF guard window is queued (BUSY=1) and runs
     right after the next SOF; a CMD written while the PHY transmits is not
     dropped either."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x05])  # HOST | SOF_EN
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x05)
 
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x5), f"no SOF {pkt}"
+    await _expect(dut, 0x5)
     dut._log.info("SOF1 seen")
 
     async def responder():
@@ -1005,14 +888,12 @@ async def test_cmd_pending(dut):
         await usb_bus.send_packet(dut, usb_bus.data_bytes(0xB, [0x55]))
         pkt = await usb_bus.recv_packet(dut)
         while pkt is not None and pkt[0] == usb_bus.pid_byte(0x5):
-            pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"exp ACK3 {pkt}"
+            pkt = await _expect(dut, 0x2)
 
     async def responder2():
         pkt = await usb_bus.recv_packet(dut)   # IN token (immediate or post-SOF)
         while pkt is not None and pkt[0] == usb_bus.pid_byte(0x5):
-            pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x9), f"exp IN {pkt}"
+            pkt = await _expect(dut, 0x9)
         await ClockCycles(dut.clk, 10)
         await usb_bus.send_packet(dut, usb_bus.data_bytes(0xB, [0xaa]))
         # write the next CMD while the PHY still sends the previous ACK
@@ -1035,11 +916,7 @@ async def test_cmd_pending(dut):
 async def test_sof_guard(dut):
     """A 64-byte OUT issued just before the guard window keeps the next SOF on
     its exact 48000-clock period."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x05])
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x05)
 
     data = [i & 0xFF for i in range(64)]
     await spi_write(dut, 9, [0])
@@ -1047,17 +924,15 @@ async def test_sof_guard(dut):
         await spi_write(dut, 0x0A, [b])
     await spi_write(dut, 9, [64])
 
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x5), f"no SOF1 {pkt}"
+    await _expect(dut, 0x5)
     t1 = cocotb.utils.get_sim_time()
 
     async def responder():
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x1), f"OUT {pkt}"
+        pkt = await _expect(dut, 0x1)
         pkt = await usb_bus.recv_packet(dut)
         assert pkt is not None and pkt[1:-2] == data
         await ClockCycles(dut.clk, 10)
-        await usb_bus.send_packet(dut, [0x80, usb_bus.pid_byte(0x2)])
+        await usb_bus.send_packet(dut, usb_bus.handshake_bytes(0x2))
     resp = cocotb.start_soon(responder())
 
     # issue the OUT ~915 us after the SOF, just before the guard window
@@ -1066,8 +941,7 @@ async def test_sof_guard(dut):
     await resp
     assert await _wait_done(dut)
 
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x5), f"no SOF2 {pkt}"
+    await _expect(dut, 0x5)
     t2 = cocotb.utils.get_sim_time()
     gap_clks = (t2 - t1) / 20833.333
     assert 47800 < gap_clks < 48200, f"SOF gap {gap_clks} clk"
@@ -1078,19 +952,14 @@ async def test_sof_guard(dut):
 async def test_host_timeout_window(dut):
     """Host IN timeout: a reply starting 15 bit times after EOP succeeds,
     one starting 30 bit times after reports TIMEOUT."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x01])
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x01)
 
     async def in_with_delay(bit_times):
         async def responder():
-            pkt = await usb_bus.recv_packet(dut)
-            assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x9)
+            await _expect(dut, 0x9)
             await Timer(bit_times * usb_bus.BIT_PS, unit="ps")
             await usb_bus.send_packet(dut, usb_bus.data_bytes(0xB, [0xa5]))
-            pkt = await usb_bus.recv_packet(dut)  # possible ACK
+            await usb_bus.recv_packet(dut)  # possible ACK
         resp = cocotb.start_soon(responder())
         await spi_write(dut, 6, [0x60])
         await resp
@@ -1113,11 +982,7 @@ async def test_host_timeout_window(dut):
 @cocotb.test()
 async def test_device_setup_unarmed(dut):
     """Device with nothing armed never handshakes a SETUP; IRQ.NAK is set."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x02])
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x02)
     # cmd_op = 0: nothing armed
 
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0xD, 0, 0))
@@ -1161,7 +1026,7 @@ async def test_token_fields(dut):
         assert pkt == usb_bus.token_bytes(0x9, 0x15, 0xE)[1:], \
             f"token {[hex(b) for b in pkt]} fields {usb_bus.token_fields(pkt)}"
         await ClockCycles(dut.clk, 10)
-        await usb_bus.send_packet(dut, [0x80, usb_bus.pid_byte(0xA)])
+        await usb_bus.send_packet(dut, usb_bus.handshake_bytes(0xA))
     resp = cocotb.start_soon(responder())
     await spi_write(dut, 6, [0x2E])
     await resp
@@ -1180,8 +1045,7 @@ async def test_token_fields(dut):
 
     # IN to (0x23, EP4): NAK, TOKEN register reports EP4
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0x23, 4))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xA), f"EP4 NAK {pkt}"
+    pkt = await _expect(dut, 0xA)
     assert (await spi_read(dut, 8, 1))[0] == 0x94
 
     # IN to another address with the same low bits: ignored
@@ -1191,11 +1055,10 @@ async def test_token_fields(dut):
 
     # IN to (0x23, EP5): DATA0 + payload, ACK -> DONE
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0x23, 5))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x3), f"EP5 DATA0 {pkt}"
+    pkt = await _expect(dut, 0x3)
     assert pkt[1:-2] == data
     await ClockCycles(dut.clk, 10)
-    await usb_bus.send_packet(dut, [0x80, usb_bus.pid_byte(0x2)])
+    await usb_bus.send_packet(dut, usb_bus.handshake_bytes(0x2))
     await ClockCycles(dut.clk, 20)
     assert (await spi_read(dut, 3, 1))[0] & 0x01, "no DONE"
     assert (await spi_read(dut, 7, 1))[0] == 0x09
@@ -1207,8 +1070,7 @@ async def test_token_fields(dut):
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x1, 0x23, 9))
     await ClockCycles(dut.clk, 6)
     await usb_bus.send_packet(dut, usb_bus.data_bytes(0xB, [7, 8]))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"EP9 ACK {pkt}"
+    pkt = await _expect(dut, 0x2)
     assert (await spi_read(dut, 8, 1))[0] == 0x19
     assert (await spi_read(dut, 7, 1))[0] == 0x81
     assert int(dut.contention_count.value) == 0
@@ -1248,29 +1110,23 @@ async def test_i2c_burst(dut):
 async def test_cmd_pending_out(dut):
     """A command queued in the SOF guard window launches right after the SOF:
     the OUT token and data are intact and IRQ.SOF for that SOF is not lost."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x05])      # HOST | SOF_EN
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x07])
+    await _tb_init(dut, ctrl=0x05, addr=0x07)
     data = [0xc0 + i for i in range(6)]
     await spi_write(dut, 9, [0])
     await spi_write(dut, 0x0A, data)
     await spi_write(dut, 9, [len(data)])
 
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x5), f"no SOF {pkt}"
+    await _expect(dut, 0x5)
 
     async def out_responder():
-        pkt = await usb_bus.recv_packet(dut)
-        assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x5), f"exp SOF {pkt}"
+        pkt = await _expect(dut, 0x5)
         pkt = await usb_bus.recv_packet(dut)
         assert pkt == usb_bus.token_bytes(0x1, 7, 2)[1:], f"exp OUT token {pkt}"
         pkt = await usb_bus.recv_packet(dut)
         assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xB) and pkt[1:-2] == data, \
             f"exp DATA1 {pkt}"
         await ClockCycles(dut.clk, 10)
-        await usb_bus.send_packet(dut, [0x80, usb_bus.pid_byte(0x2)])
+        await usb_bus.send_packet(dut, usb_bus.handshake_bytes(0x2))
 
     resp = cocotb.start_soon(out_responder())
     await wait_ns(975000)                # inside the guard window
@@ -1288,11 +1144,7 @@ async def test_host_response_errors(dut):
     """Host: SETUP always sends DATA0; a corrupted reply is BAD and a valid
     reply of the wrong type is UNEXPECTED (neither is ACKed, and a DATA reply
     to an OUT does not overwrite the TX buffer)."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x01])
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x01)
     data = [0x11, 0x22, 0x33, 0x44]
     await spi_write(dut, 9, [0])
     await spi_write(dut, 0x0A, data)
@@ -1318,7 +1170,7 @@ async def test_host_response_errors(dut):
         return (await spi_read(dut, 7, 1))[0], after
 
     # SETUP with CMD.DATA1 set still sends DATA0
-    res, after = await transact(0x40, [0x80, usb_bus.pid_byte(0x2)], expect_data_pid=0x3)
+    res, after = await transact(0x40, usb_bus.handshake_bytes(0x2), expect_data_pid=0x3)
     assert res == 0x02, f"SETUP RESULT {res:#x}"
 
     # OUT answered with a DATA packet: UNEXPECTED, no ACK, buffer intact
@@ -1330,7 +1182,7 @@ async def test_host_response_errors(dut):
     assert await spi_read(dut, 0x0A, len(data)) == data, "TX buffer overwritten"
 
     # IN answered with ACK: UNEXPECTED
-    res, after = await transact(0x20, [0x80, usb_bus.pid_byte(0x2)])
+    res, after = await transact(0x20, usb_bus.handshake_bytes(0x2))
     assert res == 0x42, f"IN/ACK RESULT {res:#x}"
 
     # IN answered with a PID-check failure: BAD, no ACK
@@ -1348,11 +1200,7 @@ async def test_host_response_errors(dut):
 async def test_device_foreign_token(dut):
     """Device: after its OUT token's data packet is lost, a token for another
     device ends the data phase, so that device's DATA is not ACKed by us."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x02])
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x02)
     await spi_write(dut, 6, [0x10])      # arm RX EP0
 
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x1, 0, 0))
@@ -1370,8 +1218,7 @@ async def test_device_foreign_token(dut):
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x1, 0, 0))
     await ClockCycles(dut.clk, 6)
     await usb_bus.send_packet(dut, usb_bus.data_bytes(0x3, [4, 5, 6]))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"no ACK {pkt}"
+    pkt = await _expect(dut, 0x2)
     assert await _wait_done(dut)
     assert await spi_read(dut, 0x0A, 3) == [4, 5, 6]
     assert int(dut.contention_count.value) == 0
@@ -1382,28 +1229,21 @@ async def test_device_token_hold_iso_idle(dut):
     """Device: TOKEN keeps the completed op's token while IRQ.DONE is set (so
     the EP of an ANY receive survives later tokens); an unarmed isochronous
     IN endpoint sends no handshake."""
-    await _tb_init(dut)
-    await spi_write(dut, 1, [0x02])
-    await spi_write(dut, 4, [0x0f])
-    await spi_write(dut, 3, [0x0f])
-    await spi_write(dut, 5, [0x00])
+    await _tb_init(dut, ctrl=0x02)
     await spi_write(dut, 6, [0x90])      # RX, ANY endpoint
 
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x1, 0, 2))
     await ClockCycles(dut.clk, 6)
     await usb_bus.send_packet(dut, usb_bus.data_bytes(0x3, [1, 2]))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"no ACK {pkt}"
+    pkt = await _expect(dut, 0x2)
     # the host moves on before software reacts
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 1))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xA), f"exp NAK {pkt}"
+    pkt = await _expect(dut, 0xA)
     assert (await spi_read(dut, 3, 1))[0] & 0x09 == 0x09
     assert (await spi_read(dut, 8, 1))[0] == 0x12, "TOKEN lost the completed op"
     await spi_write(dut, 3, [0x0f])
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 1))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xA), f"exp NAK {pkt}"
+    pkt = await _expect(dut, 0xA)
     assert (await spi_read(dut, 8, 1))[0] == 0x91
 
     # ISO on EP3, nothing armed: IN EP3 gets no handshake, IN EP2 a NAK
@@ -1416,8 +1256,7 @@ async def test_device_token_hold_iso_idle(dut):
     assert (await spi_read(dut, 3, 1))[0] & 0x08, "no NAK irq"
     assert (await spi_read(dut, 8, 1))[0] == 0x93
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 2))
-    pkt = await usb_bus.recv_packet(dut)
-    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xA), f"exp NAK {pkt}"
+    pkt = await _expect(dut, 0xA)
     assert int(dut.contention_count.value) == 0
 
 
@@ -1453,7 +1292,7 @@ async def test_eop_and_turnaround(dut):
         async def responder():
             await usb_bus.dut_eop_end(dut)
             await Timer(int(bits * usb_bus.BIT_PS), unit="ps")
-            await usb_bus.send_packet(dut, [0x80, usb_bus.pid_byte(0xA)])
+            await usb_bus.send_packet(dut, usb_bus.handshake_bytes(0xA))
         resp = cocotb.start_soon(responder())
         await spi_write(dut, 6, [0x20])
         await resp
