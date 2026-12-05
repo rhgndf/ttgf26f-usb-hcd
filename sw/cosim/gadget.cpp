@@ -112,6 +112,7 @@ void GadgetZero::service() {
     // TOKEN/RESULT are already read: clearing DONE unfreezes TOKEN
     c_.wr(R_IRQ, irq);
     uint8_t result = r[4], token = r[5], len = r[6] & 0x7f;
+    if (cfg_.verbose >= 3) log("irq 0x%02x result 0x%02x token 0x%02x len %u", irq, result, token, len);
     bool reset = false;
     if (irq & IRQ_LINE) {
         uint8_t s = c_.rd(R_STATUS);
@@ -203,7 +204,9 @@ void GadgetZero::handle_nak(uint8_t token) {
     }
     if (cfg_.verbose >= 2 && token != hint_) log("NAK hint %s EP%u", pid == PID_IN ? "IN" : "OUT", ep);
     hint_ = token;
-    if (ep == 2 && configured_) {   // interrupt: next retry only in bInterval frames
+    // interrupt: the next retry comes only bInterval frames later, so hold
+    // this arm (a halted endpoint is not held: STALL never completes)
+    if (ep == 2 && configured_ && !(pid == PID_IN ? halt_in_[2] : halt_out_[2])) {
         per_hint_ = token;
         per_until_ = c_.sim.cycle + (INT_INTERVAL + 2) * CYC_PER_MS;
     }
