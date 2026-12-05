@@ -6,7 +6,7 @@ SPI while chip **D** runs a Gadget-Zero-compatible device firmware.
 
 ```
  Linux guest                      cosim (one process, one thread for the model)
- HCD driver ── regmap/SPI ──┐     ┌──────────────────────────────────────────────┐
+ HCD driver ── spi core ────┐     ┌──────────────────────────────────────────────┐
  spi-uctl kernel module     │     │  reader thread ──mailbox──┐                  │
    /dev/spi-uctl ───────────┼──▶  │  (uctl / stream)          ▼                  │
         (or relay over a    │     │                     HostBridge ─▶ SPI master H ─┐
