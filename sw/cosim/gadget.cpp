@@ -7,19 +7,26 @@
 //   * IRQ.NAK: the host asked for something not armed; TOKEN (PID+EP) is the
 //     hint for what to arm next (e.g. IN EP1 -> load source packet, TX EP1).
 //   * IRQ.LINE with STATUS.SE0_LONG: bus reset.
+// Endpoints: 0x81/0x01 bulk and 0x82/0x02 interrupt (bInterval 4), both
+// pairs a source (64-byte packets) and a sink.
 // Arming policy (want()): an EP0 control stage in progress wins (TX EP0 for
 // IN data / status-IN, RX for OUT data / status-OUT); otherwise follow the
-// last NAKed token on EP1 (TX EP1, or STALL EP1 when halted); otherwise
-// STALL EP0 after a protocol stall, else RX with ANY=1 (SETUP + OUT on any
-// endpoint; ANY=0 until configured or while 0x01 is halted). SETUPs are
-// accepted by every armed op, so a new control transfer always gets in.
+// last NAKed token on EP1/EP2 (TX EPn, RX, or STALL EPn when halted);
+// otherwise STALL EP0 after a protocol stall, else RX with ANY=1 (SETUP +
+// OUT on any endpoint; ANY=0 until configured or while an OUT endpoint is
+// halted). SETUPs are accepted by every armed op, so a new control transfer
+// always gets in. Interrupt endpoints are periodic: the host retries a NAKed
+// interrupt token only every bInterval frames, while bulk NAKs come back
+// within the same frame. A NAKed interrupt token is therefore held for
+// bInterval+2 frames (or until served) and wins over bulk hints, else bulk
+// traffic would always re-take the single arm before the next poll.
 //
-// Buffers: buffer 0 serves EP0 and bulk OUT; buffer 1 permanently holds
-// the 64-byte bulk IN source packet, so a bulk IN only costs a CMD write
-// instead of a 64-byte SPI burst per packet (SBUF=1 only while TX EP1 is
-// armed; HBUF stays 0 except while touching buffer 1). A SETUP accepted
-// while TX EP1 is armed lands in buffer 1; it is read from there and the
-// source packet is reloaded before the next IN.
+// Buffers: buffer 0 serves EP0 and the OUT endpoints; buffer 1 permanently
+// holds the 64-byte source packet for both IN endpoints, so an IN only costs
+// a CMD write instead of a 64-byte SPI burst per packet (SBUF=1 only while
+// TX EP1/EP2 is armed; HBUF stays 0 except while touching buffer 1). A SETUP
+// accepted while TX EPn is armed lands in buffer 1; it is read from there and
+// the source packet is reloaded before the next IN.
 //
 // Changing an op that is still armed: write CMD=0 first, then wait 100 us
 // (longer than any data/handshake phase of a token accepted just before)
@@ -46,10 +53,12 @@ GadgetZero::GadgetZero(Chip& chip, const GadgetCfg& cfg)
                  0xff, 0x00, 0x00, (uint8_t)m,   // vendor class, bMaxPacketSize0
                  0x25, 0x05, 0xa0, 0xa4,      // VID 0x0525 PID 0xa4a0 (Gadget Zero)
                  0x00, 0x01, 1, 2, 3, 1};     // bcdDevice 1.00, strings, 1 config
-    cfg_desc_ = {9, 2, 32, 0, 1, 1, 0, 0xc0, 1,     // self-powered, 2 mA
-                 9, 4, 0, 0, 2, 0xff, 0, 0, 0,      // interface 0: vendor, 2 EPs
+    cfg_desc_ = {9, 2, 46, 0, 1, 1, 0, 0xc0, 1,     // 46 bytes, self-powered, 2 mA
+                 9, 4, 0, 0, 4, 0xff, 0, 0, 0,      // interface 0 alt 0: vendor, 4 EPs
                  7, 5, 0x81, 2, 64, 0, 0,           // bulk IN 0x81, 64 (source)
-                 7, 5, 0x01, 2, 64, 0, 0};          // bulk OUT 0x01, 64 (sink)
+                 7, 5, 0x01, 2, 64, 0, 0,           // bulk OUT 0x01, 64 (sink)
+                 7, 5, 0x82, 3, 64, 0, INT_INTERVAL,   // interrupt IN 0x82 (source)
+                 7, 5, 0x02, 3, 64, 0, INT_INTERVAL};  // interrupt OUT 0x02 (sink)
     strings_ = {{4, 3, 0x09, 0x04},
                 str_desc("tt_um_rhgndf_usb_hcd cosim"),
                 str_desc("Gadget Zero"),
@@ -66,13 +75,13 @@ void GadgetZero::log(const char* fmt, ...) {
 }
 
 void GadgetZero::print_stats() const {
-    fprintf(stderr, "  device: %llu resets, %llu SETUPs (%llu done, %llu stalled), bulk IN %llu pkts, "
-                    "bulk OUT %llu pkts/%llu B (%llu dup), %llu NAK irqs, %llu arm switches, %llu src loads, addr %u%s\n",
-            (unsigned long long)st.resets, (unsigned long long)st.setups, (unsigned long long)st.ctl_done,
-            (unsigned long long)st.stalls, (unsigned long long)st.in_pkts, (unsigned long long)st.out_pkts,
-            (unsigned long long)st.out_bytes, (unsigned long long)st.out_dups, (unsigned long long)st.naks,
-            (unsigned long long)st.switches, (unsigned long long)st.src_reloads, addr_,
-            configured_ ? ", configured" : "");
+    auto u = [](uint64_t v) { return (unsigned long long)v; };
+    fprintf(stderr, "  device: %llu resets, %llu SETUPs (%llu done, %llu stalled), bulk IN/OUT %llu/%llu pkts, "
+                    "int IN/OUT %llu/%llu pkts, OUT %llu B (%llu dup), %llu NAK irqs, %llu arm switches, "
+                    "%llu src loads, addr %u%s\n",
+            u(st.resets), u(st.setups), u(st.ctl_done), u(st.stalls), u(st.in_pkts[1]), u(st.out_pkts[1]),
+            u(st.in_pkts[2]), u(st.out_pkts[2]), u(st.out_bytes), u(st.out_dups), u(st.naks),
+            u(st.switches), u(st.src_reloads), addr_, configured_ ? ", configured" : "");
 }
 
 // ------------------------------------------------------------ main loop
@@ -121,9 +130,8 @@ void GadgetZero::reset_state() {
     addr_ = 0;
     pending_addr_ = -1;
     configured_ = false;
-    halt_in_ = halt_out_ = false;
-    tog_in_ = tog_out_ = false;
-    hint_ = 0;
+    for (int e = 0; e < NEP; e++) halt_in_[e] = halt_out_[e] = tog_in_[e] = tog_out_[e] = false;
+    hint_ = per_hint_ = 0;
     stage_ = IDLE;
     ctl_gen_++;
 }
@@ -146,15 +154,16 @@ void GadgetZero::handle_done(uint8_t result, uint8_t token, uint8_t len) {
     case PID_OUT:
         if (ep == 0) {
             ep0_out(len, d1);
-        } else if (ep == 1) {   // sink: count and discard
-            if (d1 == tog_out_) {
-                tog_out_ = !tog_out_;
-                st.out_pkts++;
+        } else if (ep < NEP) {   // sinks 0x01 / 0x02: count and discard
+            if ((uint8_t)token == per_hint_) per_hint_ = 0;   // interrupt poll served
+            if (d1 == tog_out_[ep]) {
+                tog_out_[ep] = !tog_out_[ep];
+                st.out_pkts[ep]++;
                 st.out_bytes += len;
-                if (cfg_.verbose >= 2) log("bulk OUT EP1 %u bytes DATA%d", len, d1);
+                if (cfg_.verbose >= 2) log("OUT EP%u %u bytes DATA%d", ep, len, d1);
             } else {
                 st.out_dups++;
-                if (cfg_.verbose) log("bulk OUT EP1 retransmission (DATA%d), dropped", d1);
+                if (cfg_.verbose) log("OUT EP%u retransmission (DATA%d), dropped", ep, d1);
             }
         } else if (cfg_.verbose) {
             log("OUT completed on unexpected EP%u", ep);
@@ -163,10 +172,11 @@ void GadgetZero::handle_done(uint8_t result, uint8_t token, uint8_t len) {
     case PID_IN:
         if (ep == 0) {
             ep0_in_done();
-        } else if (ep == 1) {
-            if (cfg_.verbose >= 2) log("bulk IN EP1 64 bytes DATA%d sent", tog_in_);
-            tog_in_ = !tog_in_;
-            st.in_pkts++;
+        } else if (ep < NEP) {   // sources 0x81 / 0x82
+            if ((uint8_t)token == per_hint_) per_hint_ = 0;
+            if (cfg_.verbose >= 2) log("IN EP%u 64 bytes DATA%d sent", ep, tog_in_[ep]);
+            tog_in_[ep] = !tog_in_[ep];
+            st.in_pkts[ep]++;
         } else if (cfg_.verbose) {
             log("IN completed on unexpected EP%u", ep);
         }
@@ -193,12 +203,16 @@ void GadgetZero::handle_nak(uint8_t token) {
     }
     if (cfg_.verbose >= 2 && token != hint_) log("NAK hint %s EP%u", pid == PID_IN ? "IN" : "OUT", ep);
     hint_ = token;
+    if (ep == 2 && configured_) {   // interrupt: next retry only in bInterval frames
+        per_hint_ = token;
+        per_until_ = c_.sim.cycle + (INT_INTERVAL + 2) * CYC_PER_MS;
+    }
 }
 
 // ------------------------------------------------------------ EP0
 void GadgetZero::on_setup(uint8_t len) {
     if (sbuf_ == 1) {
-        // TX EP1 was armed: the SETUP landed in buffer 1 over the source
+        // TX EP1/EP2 was armed: the SETUP landed in buffer 1 over the source
         // packet. Read LEN + 8 DATA in one burst (address stays at DATA).
         uint8_t b[9];
         c_.wr(R_HBUF, 1);
@@ -274,8 +288,11 @@ bool GadgetZero::std_request(const uint8_t* s, std::vector<uint8_t>& resp) {
         if (rcpt == 2) {
             uint8_t ep = wi & 0xff;
             if ((ep & 0x7f) == 0) { resp = {0, 0}; return true; }
-            if (configured_ && ep == 0x81) { resp = {(uint8_t)halt_in_, 0}; return true; }
-            if (configured_ && ep == 0x01) { resp = {(uint8_t)halt_out_, 0}; return true; }
+            if (configured_ && ep_valid(ep)) {
+                bool h = (ep & 0x80) ? halt_in_[ep & 0x0f] : halt_out_[ep & 0x0f];
+                resp = {(uint8_t)h, 0};
+                return true;
+            }
         }
         return false;
     case 0x01:   // CLEAR_FEATURE
@@ -287,9 +304,10 @@ bool GadgetZero::std_request(const uint8_t* s, std::vector<uint8_t>& resp) {
         uint8_t ep = wi & 0xff;
         if ((ep & 0x7f) == 0) return !set;
         if (!configured_) return false;
-        if (ep == 0x81) { halt_in_ = set; if (!set) tog_in_ = false; }
-        else if (ep == 0x01) { halt_out_ = set; if (!set) tog_out_ = false; }
-        else return false;
+        if (!ep_valid(ep)) return false;
+        int n = ep & 0x0f;   // clearing (even when not halted) resets the toggle
+        if (ep & 0x80) { halt_in_[n] = set; if (!set) tog_in_[n] = false; }
+        else { halt_out_[n] = set; if (!set) tog_out_[n] = false; }
         if (cfg_.verbose) log("%s_FEATURE(ENDPOINT_HALT) ep 0x%02x", set ? "SET" : "CLEAR", ep);
         return true;
     }
@@ -307,8 +325,8 @@ bool GadgetZero::std_request(const uint8_t* s, std::vector<uint8_t>& resp) {
     case 0x09:   // SET_CONFIGURATION
         if (in || rcpt || wl || wv > 1) return false;
         configured_ = wv == 1;
-        halt_in_ = halt_out_ = false;
-        tog_in_ = tog_out_ = false;
+        for (int e = 0; e < NEP; e++) halt_in_[e] = halt_out_[e] = tog_in_[e] = tog_out_[e] = false;
+        per_hint_ = 0;
         if (cfg_.verbose) log("SET_CONFIGURATION(%u)", wv);
         return true;
     case 0x0a:   // GET_INTERFACE
@@ -317,8 +335,7 @@ bool GadgetZero::std_request(const uint8_t* s, std::vector<uint8_t>& resp) {
         return true;
     case 0x0b:   // SET_INTERFACE(0, 0): resets toggles and halts
         if (in || rcpt != 1 || !configured_ || wi != 0 || wv != 0 || wl) return false;
-        halt_in_ = halt_out_ = false;
-        tog_in_ = tog_out_ = false;
+        for (int e = 0; e < NEP; e++) halt_in_[e] = halt_out_[e] = tog_in_[e] = tog_out_[e] = false;
         return true;
     default:
         return false;
@@ -393,9 +410,24 @@ void GadgetZero::ep0_in_done() {
 }
 
 // ------------------------------------------------------------ arming
+bool GadgetZero::ep_valid(uint8_t a) const {
+    return a == 0x81 || a == 0x01 || a == 0x82 || a == 0x02;
+}
+
+// RX for OUT endpoint `ep` (0 = just EP0): ANY=1 takes every OUT endpoint,
+// unless one is halted (its OUTs must STALL, not be ACKed): then only `ep`.
+GadgetZero::Arm GadgetZero::rx_arm(int ep) const {
+    Arm a;
+    a.kind = Arm::RX;
+    bool any_halted = false;
+    for (int e = 1; e < NEP; e++) any_halted |= halt_out_[e];
+    a.flag = configured_ && !any_halted;
+    a.ep = a.flag ? 0 : (uint8_t)ep;
+    return a;
+}
+
 GadgetZero::Arm GadgetZero::want() const {
     Arm a;
-    bool any = configured_ && !halt_out_;
     switch (stage_) {
     case DATA_IN:
         a.kind = Arm::TX0; a.flag = ctl_tog_; a.tag = ctl_gen_; return a;
@@ -403,32 +435,42 @@ GadgetZero::Arm GadgetZero::want() const {
         a.kind = Arm::TX0; a.flag = true; a.tag = ctl_gen_; return a;
     case DATA_OUT:
     case STATUS_OUT:
-        a.kind = Arm::RX; a.flag = any; return a;
+        return rx_arm(0);
     default:
         break;
     }
-    uint8_t pid = hint_ >> 4, ep = hint_ & 0x0f;
-    if (configured_ && ep == 1 && pid == PID_IN) {
-        if (halt_in_) a.kind = Arm::STALL1;
-        else { a.kind = Arm::TX1; a.flag = tog_in_; }
+    // a NAKed interrupt poll is held (it is retried only bInterval frames
+    // later) and beats bulk hints; otherwise follow the last NAKed token
+    uint8_t h = (per_hint_ && c_.sim.cycle < per_until_) ? per_hint_ : hint_;
+    uint8_t pid = h >> 4, ep = h & 0x0f;
+    if (configured_ && ep >= 1 && ep < NEP) {
+        if (pid == PID_IN) {
+            if (halt_in_[ep]) { a.kind = Arm::STALL; a.ep = ep; }
+            else { a.kind = Arm::TXEP; a.ep = ep; a.flag = tog_in_[ep]; }
+            return a;
+        }
+        if (pid == PID_OUT) {
+            if (halt_out_[ep]) { a.kind = Arm::STALL; a.ep = ep; return a; }
+            return rx_arm(ep);
+        }
+    }
+    if (stage_ == STALLED) {
+        a.kind = Arm::STALL;   // EP0
         return a;
     }
-    if (configured_ && ep == 1 && pid == PID_OUT && halt_out_) {
-        a.kind = Arm::STALL1;
-        return a;
-    }
-    if (stage_ == STALLED && !(ep == 1 && pid == PID_OUT)) {
-        a.kind = Arm::STALL0;
-        return a;
-    }
-    a.kind = Arm::RX;
-    a.flag = any;
-    return a;
+    return rx_arm(0);
 }
 
-const char* GadgetZero::arm_name(const Arm& a) const {
-    static const char* n[] = {"none", "RX", "TX EP0", "TX EP1", "STALL EP0", "STALL EP1"};
-    return n[a.kind];
+std::string GadgetZero::arm_name(const Arm& a) const {
+    char b[48];
+    switch (a.kind) {
+    case Arm::RX:    snprintf(b, sizeof b, a.flag ? "RX ANY" : "RX EP%u", a.ep); break;
+    case Arm::TX0:   snprintf(b, sizeof b, "TX EP0"); break;
+    case Arm::TXEP:  snprintf(b, sizeof b, "TX EP%u", a.ep); break;
+    case Arm::STALL: snprintf(b, sizeof b, "STALL EP%u", a.ep); break;
+    default:         snprintf(b, sizeof b, "none"); break;
+    }
+    return b;
 }
 
 void GadgetZero::update_arm() {
@@ -438,7 +480,7 @@ void GadgetZero::update_arm() {
         // a token accepted just before CMD=0 may still have its data or
         // handshake phase on the wire (<= ~60 us): let it complete
         st.switches++;
-        if (cfg_.verbose) log("re-arm %s -> %s", arm_name(cur_), arm_name(w));
+        if (cfg_.verbose) log("re-arm %s -> %s", arm_name(cur_).c_str(), arm_name(w).c_str());
         c_.wr(R_CMD, 0);
         armed_ = false;
         c_.delay_us(100);
@@ -463,7 +505,7 @@ void GadgetZero::arm(const Arm& w) {
     int need_sbuf = 0;
     switch (w.kind) {
     case Arm::RX:
-        cmd = mk_cmd(OP_OUT_RX, 0, false, w.flag);
+        cmd = mk_cmd(OP_OUT_RX, w.ep, false, w.flag);
         break;
     case Arm::TX0: {
         uint8_t b[65];
@@ -477,14 +519,16 @@ void GadgetZero::arm(const Arm& w) {
         cmd = mk_cmd(OP_IN_TX, 0, w.flag);
         break;
     }
-    case Arm::TX1:
+    case Arm::TXEP:   // both sources send the resident packet in buffer 1
         if (!src_loaded_) load_source();
         need_sbuf = 1;
-        cmd = mk_cmd(OP_IN_TX, 1, w.flag);
+        cmd = mk_cmd(OP_IN_TX, w.ep, w.flag);
         break;
-    case Arm::STALL0: cmd = mk_cmd(OP_STALL, 0); break;
-    case Arm::STALL1: cmd = mk_cmd(OP_STALL, 1); break;
-    default: return;
+    case Arm::STALL:
+        cmd = mk_cmd(OP_STALL, w.ep);
+        break;
+    default:
+        return;
     }
     if (sbuf_ != need_sbuf) {   // safe: nothing is armed here
         c_.wr(R_BUF, (uint8_t)(need_sbuf << 1));
@@ -493,7 +537,9 @@ void GadgetZero::arm(const Arm& w) {
     c_.wr(R_CMD, cmd);
     armed_ = true;
     cur_ = w;
-    if (cfg_.verbose >= 2)
-        log("arm %s%s (CMD=0x%02x%s)", arm_name(w), w.kind == Arm::TX0 ? "" : "",
-            cmd, w.kind == Arm::TX0 ? (cur_chunk_ ? ", chunk" : ", ZLP") : "");
+    if (cfg_.verbose >= 2) {
+        if (w.kind == Arm::TX0) log("arm TX EP0 %u bytes DATA%d (CMD=0x%02x)", cur_chunk_, w.flag, cmd);
+        else log("arm %s%s (CMD=0x%02x)", arm_name(w).c_str(),
+                 w.kind == Arm::TXEP ? (w.flag ? " DATA1" : " DATA0") : "", cmd);
+    }
 }

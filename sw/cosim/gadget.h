@@ -1,10 +1,12 @@
 // gadget.h - Gadget-Zero-compatible full-speed device firmware for instance D
-// (VID 0x0525 PID 0xa4a0, vendor interface, bulk source 0x81 / sink 0x01),
-// written as blocking C++ on top of Chip register accesses.
+// (VID 0x0525 PID 0xa4a0, vendor interface: bulk source 0x81 / sink 0x01,
+// interrupt source 0x82 / sink 0x02), written as blocking C++ on top of Chip
+// register accesses.
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 
 #include <cstdint>
+#include <string>
 #include <vector>
 
 #include "sim.h"
@@ -15,7 +17,7 @@
 
 struct GadgetCfg {
     int ep0_mps = GZ_EP0_MPS;
-    int pattern = 0;              // bulk IN data: 0 = zeros, 1 = (i % 64) % 63
+    int pattern = 0;              // IN data (0x81, 0x82): 0 = zeros, 1 = (i % 64) % 63
     int verbose = 0;
     double connect_delay_us = 100;
 };
@@ -27,7 +29,8 @@ public:
 
     struct Stats {
         uint64_t resets = 0, setups = 0, stalls = 0, ctl_done = 0;
-        uint64_t in_pkts = 0, out_pkts = 0, out_bytes = 0, out_dups = 0;
+        uint64_t in_pkts[3] = {}, out_pkts[3] = {};   // per endpoint number 1 (bulk), 2 (interrupt)
+        uint64_t out_bytes = 0, out_dups = 0;
         uint64_t naks = 0, switches = 0, src_reloads = 0, irqs = 0;
     } st;
     bool configured() const { return configured_; }
@@ -37,11 +40,16 @@ public:
 private:
     // What is armed in CMD (hardware holds only one operation at a time)
     struct Arm {
-        enum Kind : uint8_t { NONE, RX, TX0, TX1, STALL0, STALL1 } kind = NONE;
+        enum Kind : uint8_t { NONE, RX, TX0, TXEP, STALL } kind = NONE;
+        uint8_t ep = 0;        // CMD.EP (RX: 0 with ANY, or the one OUT EP)
         bool flag = false;     // RX: CMD.ANY; TX: CMD.DATA1
         uint32_t tag = 0;      // TX0: generation of the EP0 chunk
-        bool operator==(const Arm& o) const { return kind == o.kind && flag == o.flag && tag == o.tag; }
+        bool operator==(const Arm& o) const {
+            return kind == o.kind && ep == o.ep && flag == o.flag && tag == o.tag;
+        }
     };
+    static constexpr int NEP = 3;                 // endpoint numbers 0..2
+    static constexpr int INT_INTERVAL = 4;        // bInterval of 0x82 / 0x02 (frames)
     enum Stage : uint8_t { IDLE, DATA_IN, DATA_OUT, STATUS_IN, STATUS_OUT, STALLED };
 
     void service();
@@ -58,10 +66,12 @@ private:
     void ep0_in_done();
     void finish_out_data();
     Arm want() const;
+    Arm rx_arm(int ep) const;
+    bool ep_valid(uint8_t addr) const;    // 0x81 0x01 0x82 0x02
     void update_arm();
     void arm(const Arm& w);
     void load_source();
-    const char* arm_name(const Arm& a) const;
+    std::string arm_name(const Arm& a) const;
     void log(const char* fmt, ...) __attribute__((format(printf, 2, 3)));
 
     Chip& c_;
@@ -73,9 +83,11 @@ private:
     uint8_t addr_ = 0;
     int pending_addr_ = -1;
     bool configured_ = false;
-    bool halt_in_ = false, halt_out_ = false;   // 0x81 / 0x01
-    bool tog_in_ = false, tog_out_ = false;     // next expected DATA1?
+    bool halt_in_[NEP] = {}, halt_out_[NEP] = {};   // [1]: 0x81/0x01, [2]: 0x82/0x02
+    bool tog_in_[NEP] = {}, tog_out_[NEP] = {};     // next DATA1?
     uint8_t hint_ = 0;                          // last NAKed IN/OUT token
+    uint8_t per_hint_ = 0;                      // NAKed interrupt token being held
+    uint64_t per_until_ = 0;                    // ...until this cycle (or served)
 
     // EP0 control transfer
     Stage stage_ = IDLE;

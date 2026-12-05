@@ -17,7 +17,7 @@ USER_CFLAGS ?=
 # single-threaded model, fast X handling, no timing (no delays in the RTL)
 VFLAGS := --cc --exe --top-module cosim_top --no-timing \
           --x-assign fast --x-initial fast -O3 \
-          -Wno-fatal -Wno-lint -Wno-style -Wno-UNOPTFLAT \
+          -Wno-fatal -Wno-lint -Wno-style \
           --timescale 1ns/1ps -CFLAGS "-std=c++17 -Wall $(USER_CFLAGS)"
 OPT    := OPT_FAST="-O3" OPT_SLOW="-O1" OPT_GLOBAL="-O2"
 

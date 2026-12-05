@@ -109,7 +109,6 @@ struct ttusb_ep {
 	struct urb *urb;		/* URB whose stages are in progress */
 	enum ttusb_stage stage;
 	u32 wait_frame;			/* don't retry before this frame */
-	int status;			/* control: data stage result */
 	u8 naks;
 	u8 retries;
 };
@@ -327,7 +326,6 @@ static int ttusb_select_and_start(struct usb_hcd *hcd)
 		tep->urb = urb;
 		tep->naks = 0;
 		tep->retries = 0;
-		tep->status = 0;
 		tep->stage = usb_pipecontrol(urb->pipe) ? STAGE_SETUP
 							: STAGE_DATA;
 	}
@@ -344,15 +342,15 @@ static int ttusb_select_and_start(struct usb_hcd *hcd)
 
 #define TT_MORE		1	/* the URB needs more packets */
 
-/* The URB's data stage is complete: finish it or go to the status stage
- * (which a control transfer runs even after a short read). */
-static int ttusb_data_done(struct urb *urb, int status)
+/* The URB's data stage is complete: finish it, or run the status stage
+ * (also after a short read; usbcore turns a short transfer into
+ * -EREMOTEIO if the URB has URB_SHORT_NOT_OK). */
+static int ttusb_data_done(struct urb *urb)
 {
 	struct ttusb_ep *tep = urb->ep->hcpriv;
 
 	if (!usb_pipecontrol(urb->pipe))
-		return status;
-	tep->status = status;
+		return 0;
 	tep->stage = STAGE_STATUS;
 	return TT_MORE;
 }
@@ -403,7 +401,7 @@ static int ttusb_packet_done(struct ttusb *tt, struct urb *urb, u8 result,
 			return TT_MORE;
 		}
 		if (tep->stage == STAGE_STATUS)
-			return tep->status;
+			return 0;
 		usb_dotoggle(urb->dev, epnum, 1);
 		urb->actual_length += tt->curr_len;
 		/* a full last packet is followed by a ZLP if asked for */
@@ -411,14 +409,14 @@ static int ttusb_packet_done(struct ttusb *tt, struct urb *urb, u8 result,
 		    (tt->curr_len == maxp &&
 		     (urb->transfer_flags & URB_ZERO_PACKET)))
 			return TT_MORE;
-		return ttusb_data_done(urb, 0);
+		return ttusb_data_done(urb);
 
 	case PID_DATA0:
 	case PID_DATA1:		/* IN data (already ACKed by the chip) */
 		tep->naks = 0;
 		tep->retries = 0;
 		if (tep->stage == STAGE_STATUS)
-			return tep->status;
+			return 0;
 		if ((pid == PID_DATA1) != usb_gettoggle(urb->dev, epnum, 0))
 			return TT_MORE;	/* retransmission (our ACK was lost) */
 		usb_dotoggle(urb->dev, epnum, 0);
@@ -433,9 +431,7 @@ static int ttusb_packet_done(struct ttusb *tt, struct urb *urb, u8 result,
 		}
 		if (rxlen == maxp && rxlen < room)
 			return TT_MORE;
-		return ttusb_data_done(urb, rxlen < room &&
-				       (urb->transfer_flags & URB_SHORT_NOT_OK)
-				       ? -EREMOTEIO : 0);
+		return ttusb_data_done(urb);	/* short packet or full */
 
 	default:		/* not possible with ERR=OK */
 		dev_warn(&tt->spi->dev, "unexpected result %02x\n", result);
