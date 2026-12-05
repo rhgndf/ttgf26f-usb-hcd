@@ -43,7 +43,9 @@ private:
     int bulk_out(int ep, bool& tog, const uint8_t* d, int n);
     int bulk_in(int ep, bool& tog, uint8_t* buf, int* actual);
     bool wait_attach();
-    bool check_in_packets(int count, const char* what);
+    bool check_in_packets(int ep, bool& tog, int count, const char* what);
+    int try_xfer(int ep, bool in, bool& tog, uint8_t* buf, int* n);
+    void concurrent(bool int_in, int ms);
     std::string utf16(const uint8_t* d, int n);
     uint64_t now() const { return h_.sim.cycle; }
 };
@@ -218,23 +220,71 @@ bool Host::wait_attach() {
     return false;
 }
 
-// Bulk IN `count` packets on 0x81 with the current toggle; check the pattern.
-static bool g_tog_in, g_tog_out;
-bool Host::check_in_packets(int count, const char* what) {
+// IN `count` packets from 0x81 / 0x82 with toggle `tog`; check the pattern.
+static bool g_tog_in, g_tog_out;     // bulk 0x81 / 0x01
+static bool g_itog_in, g_itog_out;   // interrupt 0x82 / 0x02
+static bool good_pattern(const uint8_t* b, int n, int pattern) {
+    for (int j = 0; j < n; j++)
+        if (b[j] != (pattern == 1 ? (uint8_t)(j % 63) : 0)) return false;
+    return true;
+}
+bool Host::check_in_packets(int ep, bool& tog, int count, const char* what) {
     int good = 0, rc = 0;
     for (int i = 0; i < count; i++) {
         uint8_t buf[64];
         int n = 0;
-        rc = bulk_in(1, g_tog_in, buf, &n);
+        rc = bulk_in(ep, tog, buf, &n);
         if (rc) break;
-        bool ok = n == 64;
-        for (int j = 0; j < n && ok; j++)
-            ok = buf[j] == (cfg_.pattern == 1 ? (uint8_t)(j % 63) : 0);
+        bool ok = n == 64 && good_pattern(buf, n, cfg_.pattern);
         if (!ok) { check(false, "%s: packet %d bad (len %d, buf[1]=%d)", what, i, n, buf[1]); return false; }
         good++;
     }
-    return check(good == count, "%s: %d/%d bulk IN packets of 64 bytes, pattern %d ok%s%s",
+    return check(good == count, "%s: %d/%d IN packets of 64 bytes, pattern %d ok%s%s",
                  what, good, count, cfg_.pattern, rc ? " -> " : "", rc ? errname(rc) : "");
+}
+
+// One transaction attempt, no retry: 1 = data moved (*n bytes for IN),
+// 0 = NAK (or a dropped duplicate), <0 = STALL / error.
+int Host::try_xfer(int ep, bool in, bool& tog, uint8_t* buf, int* n) {
+    Xr x = in ? xact(OP_IN_TX, ep, tog, nullptr, 0, buf) : xact(OP_OUT_RX, ep, tog, buf, 64, nullptr);
+    if (!x.ok) return -ETIMEDOUT;
+    if (x.err()) { r_.errors++; return -EIO; }
+    switch (x.pid()) {
+    case PID_NAK: r_.naks++; return 0;
+    case PID_STALL: return -EPIPE;
+    case PID_ACK: if (in) return -EIO; tog = !tog; return 1;
+    case PID_DATA0: case PID_DATA1:
+        if (!in) return -EIO;
+        if ((x.pid() == PID_DATA1) != tog) { r_.dups++; return 0; }
+        tog = !tog;
+        *n = x.len;
+        return 1;
+    default: return -EIO;
+    }
+}
+
+// HCD-like schedule: a bulk IN stream on 0x81 retried immediately, while the
+// interrupt endpoint (0x82 IN or 0x02 OUT) is polled once per bInterval = 4
+// frames. The firmware must not let the bulk NAKs starve the interrupt poll.
+void Host::concurrent(bool int_in, int ms) {
+    uint8_t b[64] = {};
+    int nbulk = 0, nint = 0, polls = 0, n = 0, err = 0;
+    uint64_t end = now() + ms * CYC_PER_MS, next_poll = now();
+    while (now() < end && !err) {
+        if (now() >= next_poll) {
+            polls++;
+            int r = try_xfer(2, int_in, int_in ? g_itog_in : g_itog_out, b, &n);
+            if (r < 0) err = r;
+            if (r == 1 && (!int_in || (n == 64 && good_pattern(b, n, cfg_.pattern)))) nint++;
+            next_poll = now() + 4 * CYC_PER_MS;
+        }
+        int r = try_xfer(1, true, g_tog_in, b, &n);
+        if (r < 0) err = r;
+        if (r == 1 && n == 64 && good_pattern(b, n, cfg_.pattern)) nbulk++;
+    }
+    check(!err && nint >= 3 && nbulk >= 3,
+          "bulk IN stream + interrupt %s polled every 4 frames for %d ms: %d/%d polls served, %d bulk packets%s%s",
+          int_in ? "IN 0x82" : "OUT 0x02", ms, nint, polls, nbulk, err ? " -> " : "", err ? errname(err) : "");
 }
 
 void Host::run() {
@@ -279,14 +329,17 @@ void Host::run() {
 
     rc = get_desc(0x0200, 9, buf, &n);
     int total = buf[2] | (buf[3] << 8);
-    check(rc == 0 && n == 9 && total == 32, "GET_DESCRIPTOR(config, 9): %s, wTotalLength %d", errname(rc), total);
+    check(rc == 0 && n == 9 && total == 46, "GET_DESCRIPTOR(config, 9): %s, wTotalLength %d", errname(rc), total);
     rc = get_desc(0x0200, total, buf, &n);
-    bool cfg_ok = rc == 0 && n == 32 && buf[5] == 1 && buf[9 + 5] == 0xff && buf[9 + 4] == 2 &&
+    bool cfg_ok = rc == 0 && n == 46 && buf[5] == 1 && buf[9 + 5] == 0xff && buf[9 + 4] == 4 &&
                   buf[18 + 2] == 0x81 && buf[18 + 3] == 2 && buf[18 + 4] == 64 &&
-                  buf[25 + 2] == 0x01 && buf[25 + 3] == 2 && buf[25 + 4] == 64;
-    check(cfg_ok, "GET_DESCRIPTOR(config, %d): %s, %d bytes: vendor interface, bulk 0x81/0x01 64", total, errname(rc), n);
+                  buf[25 + 2] == 0x01 && buf[25 + 3] == 2 && buf[25 + 4] == 64 &&
+                  buf[32 + 2] == 0x82 && buf[32 + 3] == 3 && buf[32 + 4] == 64 && buf[32 + 6] == 4 &&
+                  buf[39 + 2] == 0x02 && buf[39 + 3] == 3 && buf[39 + 4] == 64 && buf[39 + 6] == 4;
+    check(cfg_ok, "GET_DESCRIPTOR(config, %d): %s, %d bytes: vendor interface, bulk 0x81/0x01 64, "
+          "interrupt 0x82/0x02 64 bInterval 4", total, errname(rc), n);
     rc = get_desc(0x0200, 255, buf, &n);
-    check(rc == 0 && n == 32, "GET_DESCRIPTOR(config, 255) short read: %s, %d bytes", errname(rc), n);
+    check(rc == 0 && n == 46, "GET_DESCRIPTOR(config, 255) short read: %s, %d bytes", errname(rc), n);
 
     rc = get_desc(0x0300, 255, buf, &n);
     check(rc == 0 && n == 4 && buf[2] == 0x09 && buf[3] == 0x04, "string 0: langid %02x%02x", buf[3], buf[2]);
@@ -311,7 +364,7 @@ void Host::run() {
 
     rc = control(0x00, 0x09, 1, 0, 0, nullptr, nullptr);
     check(rc == 0 && gz_.configured(), "SET_CONFIGURATION(1): %s", errname(rc));
-    g_tog_in = g_tog_out = false;
+    g_tog_in = g_tog_out = g_itog_in = g_itog_out = false;
     rc = control(0x80, 0x08, 0, 0, 1, buf, &n);
     check(rc == 0 && n == 1 && buf[0] == 1, "GET_CONFIGURATION = %d", buf[0]);
     rc = control(0x81, 0x0a, 0, 0, 1, buf, &n);
@@ -322,11 +375,11 @@ void Host::run() {
     check(rc == 0 && n == 2 && buf[0] == 0, "GET_STATUS(interface 0) = %02x %02x", buf[0], buf[1]);
     rc = control(0x82, 0x00, 0, 0x81, 2, buf, &n);
     check(rc == 0 && n == 2 && buf[0] == 0, "GET_STATUS(ep 0x81) = %02x (not halted)", buf[0]);
-    rc = control(0x82, 0x00, 0, 0x02, 2, buf, &n);
-    check(rc == -EPIPE, "GET_STATUS(ep 0x02, nonexistent) -> %s (expect STALL)", errname(rc));
+    rc = control(0x82, 0x00, 0, 0x03, 2, buf, &n);
+    check(rc == -EPIPE, "GET_STATUS(ep 0x03, nonexistent) -> %s (expect STALL)", errname(rc));
 
     // ---- bulk
-    uint64_t out0 = gz_.st.out_pkts;
+    uint64_t out0 = gz_.st.out_pkts[1];
     int sent = 0;
     for (int i = 0; i < 8; i++) {
         uint8_t d[64];
@@ -335,9 +388,9 @@ void Host::run() {
         if (rc) break;
         sent++;
     }
-    check(sent == 8 && gz_.st.out_pkts - out0 == 8, "bulk OUT 0x01: %d/8 packets ACKed, sink counted %llu%s%s",
-          sent, (unsigned long long)(gz_.st.out_pkts - out0), rc ? " -> " : "", rc ? errname(rc) : "");
-    check_in_packets(8, "bulk IN 0x81");
+    check(sent == 8 && gz_.st.out_pkts[1] - out0 == 8, "bulk OUT 0x01: %d/8 packets ACKed, sink counted %llu%s%s",
+          sent, (unsigned long long)(gz_.st.out_pkts[1] - out0), rc ? " -> " : "", rc ? errname(rc) : "");
+    check_in_packets(1, g_tog_in, 8, "bulk IN 0x81");
 
     // ---- vendor control tests (usbtest test 14), after IN traffic so the
     // SETUPs land in the source buffer (exercises the reload path)
@@ -358,7 +411,7 @@ void Host::run() {
     check(rc == -EPIPE, "unknown vendor request 0x99 -> %s (expect STALL)", errname(rc));
     rc = control(0x80, 0x00, 0, 0, 2, buf, &n);
     check(rc == 0 && n == 2, "GET_STATUS(device) after STALL: %s", errname(rc));
-    check_in_packets(4, "bulk IN after control traffic");
+    check_in_packets(1, g_tog_in, 4, "bulk IN after control traffic");
 
     // ---- halt on bulk IN 0x81
     rc = control(0x02, 0x03, 0, 0x81, 0, nullptr, nullptr);
@@ -374,7 +427,7 @@ void Host::run() {
     g_tog_in = false;   // clear halt resets the toggle (usb_clear_halt)
     rc = control(0x82, 0x00, 0, 0x81, 2, buf, &n);
     check(rc == 0 && buf[0] == 0, "GET_STATUS(ep 0x81) = %02x (cleared)", buf[0]);
-    check_in_packets(4, "bulk IN after clear halt (DATA0 first)");
+    check_in_packets(1, g_tog_in, 4, "bulk IN after clear halt (DATA0 first)");
 
     // ---- halt on bulk OUT 0x01
     uint8_t d[64] = {};
@@ -385,11 +438,11 @@ void Host::run() {
     rc = control(0x02, 0x01, 0, 0x01, 0, nullptr, nullptr);
     check(rc == 0, "CLEAR_FEATURE(ENDPOINT_HALT, 0x01): %s", errname(rc));
     g_tog_out = false;
-    out0 = gz_.st.out_pkts;
+    out0 = gz_.st.out_pkts[1];
     sent = 0;
     for (int i = 0; i < 4 && (rc = bulk_out(1, g_tog_out, d, 64)) == 0; i++) sent++;
-    check(sent == 4 && gz_.st.out_pkts - out0 == 4, "bulk OUT after clear halt: %d/4 ACKed, sink counted %llu",
-          sent, (unsigned long long)(gz_.st.out_pkts - out0));
+    check(sent == 4 && gz_.st.out_pkts[1] - out0 == 4, "bulk OUT after clear halt: %d/4 ACKed, sink counted %llu",
+          sent, (unsigned long long)(gz_.st.out_pkts[1] - out0));
 
     // ---- interleaved IN / OUT (re-arm switching both ways)
     int ok = 0;
@@ -399,6 +452,37 @@ void Host::run() {
         if (bulk_out(1, g_tog_out, d, 64) == 0 && bulk_in(1, g_tog_in, b, &m) == 0 && m == 64) ok++;
     }
     check(ok == 4, "interleaved bulk OUT/IN: %d/4 pairs", ok);
+
+    // ---- interrupt endpoints 0x82 (source) / 0x02 (sink)
+    rc = control(0x82, 0x00, 0, 0x82, 2, buf, &n);
+    check(rc == 0 && n == 2 && buf[0] == 0, "GET_STATUS(ep 0x82) = %02x (not halted)", buf[0]);
+    uint64_t iout0 = gz_.st.out_pkts[2];
+    sent = 0;
+    for (int i = 0; i < 4 && (rc = bulk_out(2, g_itog_out, d, 64)) == 0; i++) sent++;
+    check(sent == 4 && gz_.st.out_pkts[2] - iout0 == 4, "interrupt OUT 0x02: %d/4 ACKed, sink counted %llu",
+          sent, (unsigned long long)(gz_.st.out_pkts[2] - iout0));
+    check_in_packets(2, g_itog_in, 4, "interrupt IN 0x82");
+    rc = control(0x02, 0x03, 0, 0x82, 0, nullptr, nullptr);
+    int rc2 = bulk_in(2, g_itog_in, buf, &n);
+    check(rc == 0 && rc2 == -EPIPE, "SET_FEATURE(HALT, 0x82): %s, interrupt IN -> %s (expect STALL)",
+          errname(rc), errname(rc2));
+    rc = control(0x02, 0x01, 0, 0x82, 0, nullptr, nullptr);
+    g_itog_in = false;
+    check(rc == 0, "CLEAR_FEATURE(HALT, 0x82): %s", errname(rc));
+    check_in_packets(2, g_itog_in, 2, "interrupt IN after clear halt (DATA0 first)");
+    rc = control(0x02, 0x03, 0, 0x02, 0, nullptr, nullptr);
+    rc2 = bulk_out(2, g_itog_out, d, 64);
+    int rc3 = control(0x82, 0x00, 0, 0x02, 2, buf, &n);
+    check(rc == 0 && rc2 == -EPIPE && rc3 == 0 && buf[0] == 1,
+          "SET_FEATURE(HALT, 0x02): %s, interrupt OUT -> %s (expect STALL), GET_STATUS = %02x",
+          errname(rc), errname(rc2), buf[0]);
+    rc = control(0x02, 0x01, 0, 0x02, 0, nullptr, nullptr);
+    g_itog_out = false;
+    rc2 = bulk_out(2, g_itog_out, d, 64);
+    check(rc == 0 && rc2 == 0, "CLEAR_FEATURE(HALT, 0x02): %s, interrupt OUT (DATA0) -> %s",
+          errname(rc), errname(rc2));
+    concurrent(true, 40);
+    concurrent(false, 40);
 
     // ---- unconfigure: EP1 must stop responding with data
     rc = control(0x00, 0x09, 0, 0, 0, nullptr, nullptr);
@@ -410,9 +494,9 @@ void Host::run() {
     check(rc == 0 && !gz_.configured() && naks == 5, "SET_CONFIGURATION(0): %s, IN EP1 NAKed %d/5",
           errname(rc), naks);
     rc = control(0x00, 0x09, 1, 0, 0, nullptr, nullptr);
-    g_tog_in = g_tog_out = false;
+    g_tog_in = g_tog_out = g_itog_in = g_itog_out = false;
     check(rc == 0 && gz_.configured(), "SET_CONFIGURATION(1) again: %s", errname(rc));
-    check_in_packets(2, "bulk IN after reconfiguration");
+    check_in_packets(1, g_tog_in, 2, "bulk IN after reconfiguration");
     return;
 }
 
