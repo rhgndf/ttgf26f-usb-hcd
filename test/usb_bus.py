@@ -29,11 +29,26 @@ def crc16(data):
     return (~crc) & 0xFFFF
 
 
-def token_bytes(pid, address, endpoint):
-    token = (address << 4) | (endpoint & 0xF)
+def token11_bytes(pid, token):
+    """Token packet with an 11-bit payload (sent LSB first) and its CRC5."""
     c5 = crc5(token)
     return [0x80, pid_byte(pid), token & 0xFF,
             ((token >> 8) & 0x07) | (c5 << 3)]
+
+
+def token_bytes(pid, address, endpoint):
+    # USB 2.0 8.4.1: ADDR[6:0] goes out first, then ENDP[3:0]
+    return token11_bytes(pid, (address & 0x7F) | ((endpoint & 0xF) << 7))
+
+
+def sof_bytes(frame):
+    return token11_bytes(0x5, frame & 0x7FF)
+
+
+def token_fields(pkt):
+    """(address, endpoint) of a decoded token packet [pid, b1, b2]."""
+    token = pkt[1] | ((pkt[2] & 0x07) << 8)
+    return token & 0x7F, token >> 7
 
 
 def data_bytes(pid, payload):

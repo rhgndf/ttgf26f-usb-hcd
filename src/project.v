@@ -41,7 +41,6 @@ module tt_um_rhgndf_usb_hcd (
     wire [3:0] sie_irq_set;
     wire [6:0] sie_len_val;
     wire usb_tx_dp, usb_tx_dm, usb_tx_oe, usb_tx_active;
-    wire sie_token;
 
     spi_slave u_spi (
         .clk(clk), .rst_n(rst_n),
@@ -103,6 +102,6 @@ module tt_um_rhgndf_usb_hcd (
 
     assign uo_out = {3'b000, usb_tx_active, dp_sync, dm_sync, ctrl[5], irq_pin};
 
-    wire _unused = &{ena, uio_in[7:5], 1'b0};
+    wire _unused = &{ena, ui_in[7], uio_in[7:5], uio_in[3:2], irq, 1'b0};
 
 endmodule

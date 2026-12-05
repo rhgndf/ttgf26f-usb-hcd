@@ -144,9 +144,11 @@ module usb_regs (
     );
 
     // SIE read data: byte of the port-A word selected by SBUF/sptr[0]
-    assign buf_rdata = word_a >> ({sbuf, sptr[0]} * 8);
+    wire [31:0] word_a_sh = word_a >> ({sbuf, sptr[0]} * 8);
+    assign buf_rdata = word_a_sh[7:0];
     // host DATA read: byte of the port-B word selected by HBUF/hptr[0]
-    wire [7:0] host_rdata = word_b >> ({hbuf, hptr[0]} * 8);
+    wire [31:0] word_b_sh = word_b >> ({hbuf, hptr[0]} * 8);
+    wire [7:0]  host_rdata = word_b_sh[7:0];
 
     // single read port muxed by interface: SPI when CS_N low, else I2C
     reg [7:0] rdata_r;
@@ -219,6 +221,12 @@ module usb_regs (
                 fw_data <= new_word;
             end
 
+            // completed op disarms CMD. Placed before the register write so a
+            // CMD write in the same cycle wins (host: BUSY already reads 0
+            // while op_done is in flight; the new op must not become SETUP).
+            if (sie_op_done)
+                cmd_op <= 0;
+
             if (wr_en) begin
                 case (waddr)
                     ADDR_CTRL:   ctrl <= wdata[5:0];
@@ -259,9 +267,6 @@ module usb_regs (
             irq <= (wr_en && waddr == ADDR_IRQ ? (irq & ~wdata[3:0]) : irq)
                    | sie_irq_set;
 
-            if (sie_op_done)
-                cmd_op <= 0;
-
             if (sie_res_wr) result <= sie_res_val;
             if (sie_tok_wr) token  <= sie_tok_val;
             // sie_len_wr arrives the same cycle as op_done: the LEN write
@@ -283,5 +288,6 @@ module usb_regs (
         end
     end
 
+    wire _unused = &{word_a_sh[31:8], word_b_sh[31:8], 1'b0};
 
 endmodule

@@ -1,7 +1,7 @@
 ## How it works
 
-A USB 1.1 **full-speed (12 Mb/s) host *and* device controller** in a single
-Tiny Tapeout tile. A host processor (e.g. a Linux SBC or a microcontroller)
+A USB 1.1 **full-speed (12 Mb/s) host *and* device controller** in a 2x2
+Tiny Tapeout tile area. A host processor (e.g. a Linux SBC or a microcontroller)
 drives it through an 8-bit register map over **SPI** or **I2C**; both slave
 interfaces are always active and see the same registers. The register map is
 designed for the Linux `regmap` API (8-bit registers, 8-bit values,
@@ -18,7 +18,9 @@ register-file macro (as used by femtorv-soc, Apache-2.0), 32 words x 32 bits
 = 128 bytes arranged as two independent 64-byte buffers. USB PHY:
 ultraembedded `core_usb_fs_phy` (LGPL-2.1,
 github.com/ultraembedded/core_usb_fs_phy @ 68a63ff937e58e90f4f534b9c6705c649d545136). Each buffer supports
-`wMaxPacketSize` <= 64; larger packets overflow.
+`wMaxPacketSize` <= 64; larger packets overflow. The USB side works on buffer
+`BUF.SBUF` while software reads/writes buffer `HBUF` over SPI/I2C, so one
+packet can be moved while the next is on the wire.
 
 The clock must be **48 MHz** (4 samples per USB bit, 0.25 % accuracy).
 
@@ -56,10 +58,28 @@ Unlisted registers read 0. Reset value of every register is 0 unless noted.
 | 0x6 | `CMD` | RW | [3:0] `EP` · [5:4] `OP` · [6] `DATA1` · [7] `ANY` — writing starts an operation, see below |
 | 0x7 | `RESULT` | R | [3:0] `PID` · [6:4] `ERR` · [7] `RX_DATA1` |
 | 0x8 | `TOKEN` | R | device: last token addressed to us: [3:0] EP · [7:4] PID |
-| 0x9 | `LEN` | RW | [6:0] packet length 0-64 for `HBUF` (values >64 undefined). Writing resets the host pointer to 0 |
-| 0xA | `DATA` | RW | packet buffer port: accesses `buf[ptr]`, then `ptr = (ptr+1) mod 64`. Non-incrementing in bursts |
+| 0x9 | `LEN` | RW | [6:0] packet length 0-64 of buffer `HBUF` (values >64 undefined). Writing resets the host pointer to 0 |
+| 0xA | `DATA` | RW | port into buffer `HBUF`: accesses `buf[ptr]`, then `ptr = (ptr+1) mod 64`. Non-incrementing in bursts |
 | 0xB | `FRAME_L` | R | frame number [7:0]: host: last SOF sent; device: last SOF received |
 | 0xC | `FRAME_H` | R | [2:0] frame number [10:8] |
+| 0xD | `BUF` | RW | [1] `SBUF` buffer used by USB transfers · [2] `AUTO_SWAP` · [3] `ISO` isochronous mode |
+| 0xE | `HBUF` | RW | [0] buffer accessed through `LEN` / `DATA`. Writing resets the host pointer to 0 |
+
+**Packet buffers.** There are two 64-byte buffers, each with its own `LEN`.
+USB transfers send `LEN(SBUF)` bytes from buffer `SBUF`, and received data
+lands in buffer `SBUF` (with `LEN(SBUF)` set to the byte count). `LEN` and
+`DATA` access buffer `HBUF`; the host pointer resets to 0 on writes to `LEN`
+or `HBUF`, and when a received packet's length is written to the buffer
+`HBUF` selects. With `AUTO_SWAP=1` hardware toggles `SBUF` after every
+completed operation that moved data (`RESULT.ERR=0` and `RESULT.PID` not
+NAK/STALL), for ping-pong operation. With one buffer just leave
+`SBUF=HBUF=0`.
+
+**Isochronous mode** (`BUF.ISO=1`): host: every transaction is isochronous —
+an OUT completes once its data packet is sent (`RESULT=0x00`, no handshake
+expected) and received IN data is not ACKed. Device: applies to the armed
+endpoint `CMD.EP` only — received OUT data completes the operation without a
+handshake and IN data completes it as soon as it is sent.
 
 `IRQ` bits are set by hardware and cleared by writing 1 (a set event in the
 same cycle wins). `DONE`: operation completed, `RESULT` valid. `SOF`: host:
@@ -70,9 +90,12 @@ says which; useful to learn what the host is asking for).
 PIDs: OUT=0x1, IN=0x9, SOF=0x5, SETUP=0xD, DATA0=0x3, DATA1=0xB, ACK=0x2,
 NAK=0xA, STALL=0xE.
 
-`RESULT.ERR`: 0 `OK`, 1 `TIMEOUT` (no response started within ~18 bit times),
-2 `BAD` (CRC, bit-stuff, PID-check or framing error), 3 `OVERFLOW` (data
-packet longer than 64 bytes), 4 `UNEXPECTED` (valid packet of the wrong type).
+`RESULT.ERR` (host mode): 0 `OK`, 1 `TIMEOUT` (no response started within
+~18 bit times), 2 `BAD` (CRC, bit-stuff, PID-check or line error; `PID`=0),
+3 `OVERFLOW` (data packet longer than 64 bytes), 4 `UNEXPECTED` (valid packet
+of the wrong type, e.g. DATA in reply to SETUP/OUT, ACK in reply to IN, or a
+token; `PID` = the received PID). On every error the reply is not ACKed and
+the buffer of a SETUP/OUT is left intact for a retry.
 
 #### Host mode (`CTRL.HOST=1`)
 
@@ -80,9 +103,9 @@ Write `CMD` with `OP`: 0 `SETUP`, 1 `OUT`, 2 `IN` (3 is ignored) for
 endpoint `EP` of device `ADDR`. `STATUS.BUSY` is set until the transaction
 ends, then `IRQ.DONE` is raised. Writes to `CMD` while busy are ignored.
 
-* `SETUP` / `OUT`: sends the token, then DATA0 (`SETUP` always uses DATA0) or
-  DATA0/DATA1 per `CMD.DATA1` with `LEN` bytes from the buffer, then waits for
-  the handshake. `RESULT.PID` = ACK / NAK / STALL.
+* `SETUP` / `OUT`: sends the token, then DATA0 (`SETUP` always uses DATA0,
+  ignoring `CMD.DATA1`) or DATA0/DATA1 per `CMD.DATA1` with `LEN` bytes from
+  the buffer, then waits for the handshake. `RESULT.PID` = ACK / NAK / STALL.
 * `IN`: sends the token and waits for the reply. A good DATA0/DATA1 packet is
   stored in the buffer (`LEN` = byte count, pointer reset) and ACKed;
   `RESULT.PID` is the received data PID — software checks it against the
@@ -117,7 +140,7 @@ packets are ignored (no handshake, the host retries). Data toggles are
 software's job: if `RX_DATA1` is not the expected toggle the packet is a
 retransmission whose ACK was lost — just re-arm. If the host does not ACK
 our IN data the operation stays armed and the same data is resent on the
-next IN. Isochronous transfers are not supported.
+next IN. Isochronous endpoints: see `BUF.ISO` above.
 
 Typical EP0 control flow: arm `RX`; on SETUP, decode it; for an IN data
 stage arm `TX` EP0 with 8-byte chunks (DATA1, DATA0, ...); status stage:
@@ -137,7 +160,9 @@ streams the buffer. Linux: `regmap` with `read_flag_mask = 0x80`.
 **I2C** (up to 1 MHz, 7-bit address `0b10110 A1 A0` = 0x58-0x5B selected by
 `ui[5:4]`): standard register-pointer protocol — write `[reg] [data...]`, or
 write `[reg]` then repeated-START read. Same auto-increment rules as SPI. No
-clock stretching.
+clock stretching. Each (repeated) START that begins a write takes a new
+register pointer. The master must hold SDA for >= 50 ns after SCL falls (no
+internal SDA hold delay).
 
 ## How to test
 
@@ -150,9 +175,9 @@ Device-mode smoke test (over SPI or I2C): write `CTRL=0x02` (device, connect),
 (bus reset), then `IRQ.DONE` with `RESULT.PID=0xD` and an 8-byte SETUP
 packet in the buffer (read `LEN` then 8x `DATA`).
 
-Host-mode smoke test: write `CTRL=0x01` (host), plug in a full-speed device,
-wait for `IRQ.LINE` with `STATUS.SE0_LONG=0, DP=1`, set `CTRL=0x09` (bus
-reset) for 20 ms, then `CTRL=0x05` (SOF on), write the 8-byte
+Host-mode smoke test: write `CTRL=0x21` (host, VBUS on), plug in a full-speed
+device, wait for `IRQ.LINE` with `STATUS.SE0_LONG=0, DP=1`, set `CTRL=0x29`
+(bus reset) for 20 ms, then `CTRL=0x25` (SOF on), write the 8-byte
 GET_DESCRIPTOR(device, 8) request to the buffer (`LEN=8`, 8x `DATA`), `ADDR=0`,
 `CMD=0x00` (SETUP EP0) and expect `RESULT.PID=ACK`; then `CMD=0x60` (IN
 DATA1) until `RESULT.PID=DATA1` and read the descriptor from the buffer.
