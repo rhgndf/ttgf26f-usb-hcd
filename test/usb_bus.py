@@ -1,5 +1,6 @@
 """Small bit-level USB full-speed bus helpers for cocotb."""
-from cocotb.triggers import Timer, FallingEdge
+from cocotb.triggers import Timer, RisingEdge
+from cocotb.utils import get_sim_time
 
 BIT_PS = 83333
 
@@ -73,16 +74,16 @@ def packet_bits(packet):
     return bits
 
 
-async def wait_tx_packet(dut, limit_cycles=4000):
-    seen = False
-    for _ in range(limit_cycles):
-        await Timer(1000.0 / 48.0, unit="ns")
-        active = (int(dut.uo_out.value) >> 4) & 1
-        if active:
-            seen = True
-        elif seen:
-            return
-    raise AssertionError("timed out waiting for a DUT USB transmit packet")
+async def dut_eop_end(dut):
+    """Wait for the end of the SE0 of the DUT's next EOP; return sim time (ns)."""
+    seen_se0 = False
+    while True:
+        await RisingEdge(dut.clk)
+        pins = int(dut.uio_in.value)
+        if (pins & 3) == 0 and (int(dut.uio_oe.value) & 3):
+            seen_se0 = True
+        elif seen_se0 and (pins & 3) == 1:
+            return get_sim_time(unit="ns")
 
 
 async def send_packet(dut, packet, bit_period=BIT_PS, jitter_ns=0.0):

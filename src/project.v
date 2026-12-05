@@ -24,11 +24,10 @@ module tt_um_rhgndf_usb_hcd (
     wire [6:0] target_addr;
     wire [3:0] cmd_ep;
     wire [1:0] cmd_op;
-    wire cmd_data1, cmd_any, cmd_pend, cmd_ack;
+    wire cmd_data1, cmd_any, cmd_pend;
     wire [6:0] len_reg;
     wire       iso;
     wire [7:0] buf_rdata;
-    wire [3:0] irq;
     wire irq_pin;
 
     wire sie_busy;
@@ -67,7 +66,7 @@ module tt_um_rhgndf_usb_hcd (
         .dm_sync(dm_sync), .se0_long(se0_long), .frame(frame),
         .ctrl(ctrl), .addr_reg(target_addr), .cmd_ep(cmd_ep),
         .cmd_op(cmd_op), .cmd_data1(cmd_data1), .cmd_any(cmd_any),
-        .cmd_pend(cmd_pend), .sie_cmd_ack(cmd_ack),
+        .cmd_pend(cmd_pend),
         .len_reg(len_reg), .iso(iso),
         .buf_rdata(buf_rdata),
         .sie_buf_we(sie_buf_we), .sie_buf_wdata(sie_buf_wdata),
@@ -76,14 +75,14 @@ module tt_um_rhgndf_usb_hcd (
         .sie_res_val(sie_res_val), .sie_tok_wr(sie_tok_wr),
         .sie_tok_val(sie_tok_val), .sie_len_wr(sie_len_wr),
         .sie_len_val(sie_len_val), .sie_irq_set(sie_irq_set),
-        .irq(irq), .irq_pin(irq_pin)
+        .irq_pin(irq_pin)
     );
 
     usb_sie u_sie (
         .clk(clk), .rst_n(rst_n), .dp_in(uio_in[0]), .dm_in(uio_in[1]),
         .ctrl(ctrl), .addr_reg(target_addr), .cmd_ep(cmd_ep),
         .cmd_op(cmd_op), .cmd_data1(cmd_data1), .cmd_any(cmd_any),
-        .cmd_pend(cmd_pend), .cmd_ack(cmd_ack),
+        .cmd_pend(cmd_pend),
         .len_reg(len_reg), .iso(iso),
         .buf_rdata(buf_rdata),
         .busy(sie_busy), .dp_sync(dp_sync), .dm_sync(dm_sync),
@@ -102,6 +101,6 @@ module tt_um_rhgndf_usb_hcd (
 
     assign uo_out = {3'b000, usb_tx_active, dp_sync, dm_sync, ctrl[5], irq_pin};
 
-    wire _unused = &{ena, ui_in[7], uio_in[7:5], uio_in[3:2], irq, 1'b0};
+    wire _unused = &{ena, ui_in[7], uio_in[7:5], uio_in[3:2], 1'b0};
 
 endmodule

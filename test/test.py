@@ -1201,7 +1201,8 @@ async def test_token_fields(dut):
     assert (await spi_read(dut, 7, 1))[0] == 0x09
     assert (await spi_read(dut, 8, 1))[0] == 0x95
 
-    # OUT to (0x23, EP9) with RX armed on EP9
+    # OUT to (0x23, EP9) with RX armed on EP9 (clear DONE: it freezes TOKEN)
+    await spi_write(dut, 3, [0x0f])
     await spi_write(dut, 6, [0x19])
     await usb_bus.send_packet(dut, usb_bus.token_bytes(0x1, 0x23, 9))
     await ClockCycles(dut.clk, 6)
@@ -1373,4 +1374,93 @@ async def test_device_foreign_token(dut):
     assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"no ACK {pkt}"
     assert await _wait_done(dut)
     assert await spi_read(dut, 0x0A, 3) == [4, 5, 6]
+    assert int(dut.contention_count.value) == 0
+
+
+@cocotb.test()
+async def test_device_token_hold_iso_idle(dut):
+    """Device: TOKEN keeps the completed op's token while IRQ.DONE is set (so
+    the EP of an ANY receive survives later tokens); an unarmed isochronous
+    IN endpoint sends no handshake."""
+    await _tb_init(dut)
+    await spi_write(dut, 1, [0x02])
+    await spi_write(dut, 4, [0x0f])
+    await spi_write(dut, 3, [0x0f])
+    await spi_write(dut, 5, [0x00])
+    await spi_write(dut, 6, [0x90])      # RX, ANY endpoint
+
+    await usb_bus.send_packet(dut, usb_bus.token_bytes(0x1, 0, 2))
+    await ClockCycles(dut.clk, 6)
+    await usb_bus.send_packet(dut, usb_bus.data_bytes(0x3, [1, 2]))
+    pkt = await usb_bus.recv_packet(dut)
+    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0x2), f"no ACK {pkt}"
+    # the host moves on before software reacts
+    await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 1))
+    pkt = await usb_bus.recv_packet(dut)
+    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xA), f"exp NAK {pkt}"
+    assert (await spi_read(dut, 3, 1))[0] & 0x09 == 0x09
+    assert (await spi_read(dut, 8, 1))[0] == 0x12, "TOKEN lost the completed op"
+    await spi_write(dut, 3, [0x0f])
+    await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 1))
+    pkt = await usb_bus.recv_packet(dut)
+    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xA), f"exp NAK {pkt}"
+    assert (await spi_read(dut, 8, 1))[0] == 0x91
+
+    # ISO on EP3, nothing armed: IN EP3 gets no handshake, IN EP2 a NAK
+    await spi_write(dut, 0x0D, [0x08])
+    await spi_write(dut, 6, [0x03])
+    await spi_write(dut, 3, [0x0f])
+    await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 3))
+    pkt = await usb_bus.recv_packet(dut, limit_cycles=200)
+    assert pkt is None, f"iso EP answered {pkt}"
+    assert (await spi_read(dut, 3, 1))[0] & 0x08, "no NAK irq"
+    assert (await spi_read(dut, 8, 1))[0] == 0x93
+    await usb_bus.send_packet(dut, usb_bus.token_bytes(0x9, 0, 2))
+    pkt = await usb_bus.recv_packet(dut)
+    assert pkt is not None and pkt[0] == usb_bus.pid_byte(0xA), f"exp NAK {pkt}"
+    assert int(dut.contention_count.value) == 0
+
+
+@cocotb.test()
+async def test_eop_and_turnaround(dut):
+    """Every DUT EOP ends with one driven J bit, back-to-back host packets
+    are >= 2 bit times apart, and the host reply timeout falls inside the
+    16-18 bit window of USB 2.0 7.1.19.1."""
+    await _tb_init(dut)
+    await spi_write(dut, 1, [0x01])
+    await spi_write(dut, 5, [0x00])
+    await spi_write(dut, 9, [2])
+
+    async def out_gap():
+        t_end = await usb_bus.dut_eop_end(dut)
+        j_clks = 0
+        while int(dut.uio_oe.value) & 3:
+            assert int(dut.uio_in.value) & 3 == 1, "EOP must end in J"
+            j_clks += 1
+            await RisingEdge(dut.clk)
+        while int(dut.uio_in.value) & 3 != 2:   # first K of the DATA SYNC
+            await RisingEdge(dut.clk)
+        gap = (cocotb.utils.get_sim_time(unit="ns") - t_end) / 83.333
+        return j_clks, gap
+    mon = cocotb.start_soon(out_gap())
+    await spi_write(dut, 6, [0x10])
+    j_clks, gap = await mon
+    assert j_clks >= 4, f"EOP J driven for {j_clks} clk"
+    assert gap >= 2.0, f"token->DATA gap {gap:.2f} bit times"
+    assert await _wait_done(dut)
+
+    async def in_reply(bits):
+        async def responder():
+            await usb_bus.dut_eop_end(dut)
+            await Timer(int(bits * usb_bus.BIT_PS), unit="ps")
+            await usb_bus.send_packet(dut, [0x80, usb_bus.pid_byte(0xA)])
+        resp = cocotb.start_soon(responder())
+        await spi_write(dut, 6, [0x20])
+        await resp
+        assert await _wait_done(dut)
+        await ClockCycles(dut.clk, 200)
+        return (await spi_read(dut, 7, 1))[0]
+
+    assert await in_reply(16.0) == 0x0A, "16-bit turnaround must be accepted"
+    assert (await in_reply(18.0)) >> 4 == 1, "18-bit turnaround must time out"
     assert int(dut.contention_count.value) == 0
