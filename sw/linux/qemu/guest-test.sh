@@ -23,7 +23,7 @@ IRQ=$(arg irq); IRQ=${IRQ:-1}
 RELOAD=$(arg reload); RELOAD=${RELOAD:-1}
 REPLUG=$(arg replug); REPLUG=${REPLUG:-1}
 DEV=/sys/bus/usb/devices/1-1
-pass=0; fail=0
+pass=0; fail=0; skip=0
 
 wait_enum() {	# until usbtest is bound to the device (or 300 s)
 	i=0
@@ -39,14 +39,21 @@ wait_enum() {	# until usbtest is bound to the device (or 300 s)
 	     "address $(cat $DEV/devnum)"
 }
 
+ran() { dmesg | grep -c "usbtest .*: TEST $1: "; }
+
 run_test() {	# test count
 	start=$(cut -d' ' -f1 /proc/uptime)
+	before=$(ran "$1")
 	# testusb exits 0 even if a test fails; failures print "--> errno"
 	testusb -a -t "$1" -c "$2" -s "$SIZE" -v "$VARY" > /tmp/out 2>&1
-	if [ $? -eq 0 ] && ! grep -q -- "-->" /tmp/out; then
-		r=PASS; pass=$((pass + 1))
-	else
+	if [ $? -ne 0 ] || grep -q -- "-->" /tmp/out; then
 		r=FAIL; fail=$((fail + 1))
+	elif [ "$(ran "$1")" = "$before" ]; then
+		# usbtest returns success without logging "TEST n:" when the
+		# device or the options don't apply (iso, pattern != 0 for 27/28)
+		r=SKIP; skip=$((skip + 1))
+	else
+		r=PASS; pass=$((pass + 1))
 	fi
 	end=$(cut -d' ' -f1 /proc/uptime)
 	echo "guest: test $1: $r ($start..$end s) $(tail -1 /tmp/out)"
@@ -106,7 +113,7 @@ if dmesg | grep -qE "WARNING:|BUG:|possible .*locking|circular locking|Call Trac
 	echo "guest: KERNEL WARNINGS:"; dmesg | grep -B2 -A20 -E "WARNING:|BUG:"
 	fail=$((fail + 1))
 fi
-echo "guest: usbtest summary: $pass passed, $fail failed" \
+echo "guest: usbtest summary: $pass passed, $fail failed, $skip not applicable" \
      "(count=$COUNT size=$SIZE vary=$VARY pattern=$PATTERN irq=$IRQ)"
 dmesg | grep -iE "ttusb|usb 1-1|usbtest" | tail -20
 [ $fail -eq 0 ]
