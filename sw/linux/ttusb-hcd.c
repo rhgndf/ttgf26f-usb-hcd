@@ -375,6 +375,9 @@ static int ttusb_packet_done(struct ttusb *tt, struct urb *urb, u8 result,
 			return -EOVERFLOW;
 		if (++tep->retries >= TT_ERR_RETRIES)
 			return err == ERR_TIMEOUT ? -ETIME : -EPROTO;
+		/* retry in the next frame: a device that is still
+		 * re-arming can miss a SETUP several times in a row */
+		tep->wait_frame = tt->frame + 1;
 		return TT_MORE;
 	}
 
