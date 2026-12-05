@@ -90,25 +90,19 @@ async def dut_eop_end(dut):
             return get_sim_time(unit="ns")
 
 
-async def send_packet(dut, packet, bit_period=BIT_PS, jitter_ns=0.0):
+async def send_packet(dut, packet):
     """Drive a packet through the external USB line model; release to FS J."""
-    bits = packet_bits(packet)
-    dp, dm = 1, 0  # full-speed idle J
+    dp = 1  # full-speed idle J; NRZI: a 0 bit toggles the line
+    cells = []
+    for bit in packet_bits(packet):
+        dp ^= bit == 0
+        cells.append((dp, 1 - dp))
+    cells += [(0, 0), (0, 0), (1, 0)]  # EOP: 2 bits SE0, 1 bit J
     dut.model_usb_oe.value = 3
-
-    async def cell(line_dp, line_dm, index):
+    for line_dp, line_dm in cells:
         dut.model_usb_dp.value = line_dp
         dut.model_usb_dm.value = line_dm
-        delta = int(jitter_ns * 1000) if index % 2 == 0 else -int(jitter_ns * 1000)
-        await Timer(bit_period + delta, unit="ps")
-
-    for index, bit in enumerate(bits):
-        if bit == 0:
-            dp, dm = (0, 1) if dp else (1, 0)
-        await cell(dp, dm, index)
-    for index in range(2):
-        await cell(0, 0, len(bits) + index)
-    await cell(1, 0, len(bits) + 2)
+        await Timer(BIT_PS, unit="ps")
     dut.model_usb_oe.value = 0
     dut.model_fs_pullup.value = 1
     await Timer(4 * 20834, unit="ps")
