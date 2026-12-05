@@ -57,7 +57,8 @@ module i2c_slave (
 
     localparam ST_IDLE = 0, ST_ADDR = 1, ST_ACKA = 2,
                ST_RX   = 3, ST_ACKD = 4, ST_TX = 5,
-               ST_TXA  = 6, ST_WAIT = 7, ST_ACKB = 8, ST_ACKD2 = 9;
+               ST_TXA  = 6, ST_WAIT = 7, ST_ACKB = 8, ST_ACKD2 = 9,
+               ST_TXS  = 10;
     reg [3:0] state;
 
     reg [7:0] sr;         // shared shift register (rx and tx)
@@ -95,6 +96,7 @@ module i2c_slave (
                 state   <= ST_ADDR;
                 bit_cnt <= 0;
                 sda_oe  <= 0;
+                got_ptr <= 0;   // a (repeated) START begins a new transfer
             end else begin
                 case (state)
                     ST_ADDR: if (scl_rise) begin
@@ -115,12 +117,14 @@ module i2c_slave (
                     // first falling edge starts the ACK bit, the second ends it.
                     ST_ACKA: if (scl_fall) begin
                         sda_oe <= 1; // ACK, asserted only in the low half
-                        if (rw) begin
-                            state  <= ST_TX;
-                            sr     <= rdata; // prefetch read byte
-                        end else begin
-                            state  <= ST_ACKB;
-                        end
+                        state  <= rw ? ST_TXS : ST_ACKB;
+                    end
+                    // end of the address ACK clock: drive bit 7 of the first byte
+                    ST_TXS: if (scl_fall) begin
+                        sda_oe  <= ~rdata[7];
+                        sr      <= {rdata[6:0], 1'b1};
+                        bit_cnt <= 1;
+                        state   <= ST_TX;
                     end
                     ST_ACKB: if (scl_fall) begin
                         sda_oe <= 0;
@@ -152,17 +156,17 @@ module i2c_slave (
                         state  <= ST_RX;
                     end
 
-                    ST_TX: begin
-                        // Advance to the next bit on SCL falling edges.
-                        if (scl_fall) begin
+                    // bit_cnt = bits of this byte already driven (bit 7 is
+                    // driven on entry): falls 1..7 drive bits 6..0, the
+                    // 8th fall (bit_cnt wrapped to 0) releases SDA for the ACK
+                    ST_TX: if (scl_fall) begin
+                        if (bit_cnt == 0) begin
+                            sda_oe <= 0;
+                            state  <= ST_TXA;
+                        end else begin
                             sda_oe  <= ~sr[7];
                             sr      <= {sr[6:0], 1'b1};
                             bit_cnt <= bit_cnt + 1;
-                            if (bit_cnt == 7) begin
-                                bit_cnt <= 0;
-                                state   <= ST_TXA;
-                                sda_oe  <= 0; // release for master ACK
-                            end
                         end
                     end
 
@@ -175,9 +179,11 @@ module i2c_slave (
                         end
                         if (scl_fall) begin
                             if (master_ack) begin
-                                state <= ST_TX;
-                                bit_cnt <= 0;
-                                sr <= rdata; // prefetch next byte (addr settled)
+                                // next byte (addr has settled): drive bit 7 now
+                                sda_oe  <= ~rdata[7];
+                                sr      <= {rdata[6:0], 1'b1};
+                                bit_cnt <= 1;
+                                state   <= ST_TX;
                             end else begin
                                 state <= ST_WAIT;
                             end
@@ -190,9 +196,6 @@ module i2c_slave (
             end
         end
     end
-
-    // re strobe fires at the 9th clock: implemented above at bit_cnt==7->TXA
-    // (one bit early visually but exactly once per transferred byte)
 
     wire _unused = &{bit_cnt, 1'b0};
 
