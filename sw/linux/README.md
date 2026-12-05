@@ -60,24 +60,28 @@ Modelled on `drivers/usb/host/max3421-hcd.c` (another SPI host controller):
 
 ## Running the test
 
-Requirements (Ubuntu 24.04): `qemu-system-x86 linux-source-6.8.0 flex
-bison bc libelf-dev busybox-static cpio verilator`.
+Requirements (Ubuntu 24.04): `qemu-system-x86 flex bison bc libelf-dev
+libssl-dev busybox-static cpio verilator`.
 
-Build a small guest kernel once:
+Build a small guest kernel once (any kernel from 6.8 on works; the
+results below are from 7.3.7). `O=` keeps the build out of the source
+tree, and `KDIR` below is that build directory:
 
 ```bash
-tar xjf /usr/src/linux-source-6.8.0/linux-source-6.8.0.tar.bz2
-cd linux-source-6.8.0
-make tinyconfig
-scripts/kconfig/merge_config.sh -m .config /path/to/sw/linux/qemu/guest.config
-make olddefconfig
-make -j"$(nproc)" bzImage modules
+git clone --depth 1 --branch v7.3.7 \
+    https://git.kernel.org/pub/scm/linux/kernel/git/stable/linux.git
+cd linux
+make O=$HOME/kbuild tinyconfig
+scripts/kconfig/merge_config.sh -O $HOME/kbuild -m $HOME/kbuild/.config \
+    /path/to/sw/linux/qemu/guest.config
+make O=$HOME/kbuild olddefconfig
+make O=$HOME/kbuild -j"$(nproc)" bzImage modules
 ```
 
 Build the chip model (`make -C ../cosim all static`), then:
 
 ```bash
-KDIR=/path/to/linux-source-6.8.0 ./qemu/run-qemu.sh relay tests=1,2,9,10,13,14
+KDIR=$HOME/kbuild ./qemu/run-qemu.sh relay tests=1,2,9,10,13,14
 ```
 
 ## Results
