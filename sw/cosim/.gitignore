@@ -1,0 +1,4 @@
+# Verilator / build output
+obj_dir*/
+cosim-static
+__pycache__/
