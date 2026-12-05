@@ -1,5 +1,5 @@
 """Small bit-level USB full-speed bus helpers for cocotb."""
-from cocotb.triggers import Timer, RisingEdge
+from cocotb.triggers import First, RisingEdge, Timer, ValueChange
 from cocotb.utils import get_sim_time
 
 BIT_PS = 83333
@@ -109,48 +109,47 @@ async def send_packet(dut, packet):
 
 
 async def recv_packet(dut, limit_cycles=100000):
-    """Decode one DUT-driven packet. Returns destuffed byte list, or None."""
-    step = 5000  # ~16.7 samples per bit cell, incommensurate with clk edges
-    started = False
-    samples = []
-    for _ in range(limit_cycles * 4):
-        await Timer(step, unit="ps")
+    """Decode one DUT-driven packet. Returns destuffed byte list, or None.
+    Event-driven: wakes only on pin changes, timestamps each D+/D- level."""
+    def tx_active():
+        return (int(dut.uo_out.value) >> 4) & 1
+
+    timeout = Timer(limit_cycles * 20, unit="ns")
+    while not tx_active():
+        if await First(ValueChange(dut.uo_out), timeout) is timeout:
+            return None
+
+    def line():
         pins = int(dut.uio_in.value)
-        samples.append((pins & 1, (pins >> 1) & 1))
-        if (int(dut.uo_out.value) >> 4) & 1:
-            started = True
-            break
-    if not started:
-        return None
-    for _ in range(16 * 640 + 256):  # ~51 us, covers a 70-byte packet
-        await Timer(step, unit="ps")
-        pins = int(dut.uio_in.value)
-        samples.append((pins & 1, (pins >> 1) & 1))
-        if not ((int(dut.uo_out.value) >> 4) & 1) and (int(dut.uio_oe.value) & 3) == 0:
+        return (pins & 1, (pins >> 1) & 1)
+
+    levels = [(get_sim_time("ps"), line())]
+    cap = Timer(52480, unit="ns")  # ~630 bit times: covers a 70-byte packet
+    while True:
+        trig = await First(ValueChange(dut.uio_in), ValueChange(dut.uo_out),
+                           ValueChange(dut.uio_oe), cap)
+        now, lv = get_sim_time("ps"), line()
+        if lv != levels[-1][1]:
+            if now - levels[-1][0] < BIT_PS // 4 and len(levels) > 1:
+                levels[-1] = (levels[-1][0], lv)   # merge sub-bit glitch (GL skew)
+            else:
+                levels.append((now, lv))
+        if trig is cap or (not tx_active() and (int(dut.uio_oe.value) & 3) == 0):
             break
 
-    # Keep samples from the first SYNC K through the EOP SE0.
-    start = 0
-    while start < len(samples) and samples[start] == (1, 0):
-        start += 1
-    se0 = start
-    while se0 < len(samples) and samples[se0] != (0, 0):
-        se0 += 1
-    cells = samples[start:se0]
-    if len(cells) < 64:
+    # Keep levels from the first SYNC K through the EOP SE0.
+    i = 0
+    while i < len(levels) and levels[i][1] == (1, 0):
+        i += 1
+    j = i
+    while j < len(levels) and levels[j][1] != (0, 0):
+        j += 1
+    if i >= len(levels) or j >= len(levels) or levels[j][0] - levels[i][0] < 4 * BIT_PS:
         return None
-
-    # Edge-interval decode: a transition every ~16.7 samples is a 0 bit;
-    # each extra ~16.7 samples of hold is a 1 bit.
-    bits = [0]
-    prev = 0
-    for i in range(1, len(cells)):
-        if cells[i] != cells[i - 1]:
-            gap = i - prev
-            bits += [1] * (max(1, round(gap / 16.67)) - 1)
-            bits.append(0)
-            prev = i
-    bits += [1] * max(0, round((len(cells) - prev) / 16.67) - 1)
+    bits = []
+    for k in range(i, j):
+        n = max(1, round((levels[k + 1][0] - levels[k][0]) / BIT_PS))
+        bits += [0] + [1] * (n - 1)
 
     out = []
     byte = 0

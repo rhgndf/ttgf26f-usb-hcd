@@ -1,6 +1,5 @@
 """Register-interface and USB transaction tests for the USB controller."""
 import cocotb
-from cocotb.clock import Clock
 from cocotb.triggers import ClockCycles, RisingEdge, Timer
 
 import usb_bus
@@ -104,7 +103,6 @@ async def i2c_read_byte(dut, ack):
 async def _tb_init(dut, ctrl=None, addr=0, pullup=True):
     """Clock, reset and line model; with ctrl, also write CTRL, enable and
     clear all IRQs and set ADDR."""
-    cocotb.start_soon(Clock(dut.clk, 20834, unit="ps").start())
     dut.ena.value = 1
     dut.rst_n.value = 0
     dut.ui_in.value = 0x4c  # CS_N, SCL, VBUS
@@ -137,13 +135,13 @@ def _payload(n, seed=0):
 
 
 async def _fill_buffer(dut, data, hbuf=None):
-    """Write data into the host buffer one SPI transaction per byte (each
-    DATA write advances the host pointer), then set LEN, which rewinds it."""
+    """Burst-write data into the host buffer (DATA does not auto-increment
+    the register address; each write advances the buffer pointer), then
+    set LEN, which rewinds the pointer."""
     if hbuf is not None:
         await spi_write(dut, 0x0E, [hbuf])
     await spi_write(dut, 9, [0])
-    for b in data:
-        await spi_write(dut, 0x0A, [b])
+    await spi_write(dut, 0x0A, data)
     await spi_write(dut, 9, [len(data)])
 
 
@@ -499,7 +497,7 @@ async def test_buffer_lengths(dut):
     for n in (0, 1, 8, 63, 64):
         await host_out(n)
 
-    # ---------- back-to-back host DATA writes then readback, both parities ----------
+    # ---------- single-byte host DATA writes then readback, both parities ----------
     # alternating 0xAA/0x55 exercises every byte position and both half-words
     await spi_write(dut, 9, [0])        # LEN write resets buffer pointer
     pattern = [0xAA if i % 2 == 0 else 0x55 for i in range(64)]
@@ -589,9 +587,10 @@ async def test_device_buffer_lengths(dut):
     assert int(dut.contention_count.value) == 0
 
 
-async def _hpend_monitor(dut, counter, arm):
-    """Count cycles where the host-write collision pending register is set.
-    Silently does nothing under GATES where the hierarchy is absent."""
+async def _hpend_monitor(dut, counter):
+    """Count cycles where the host-write collision pending register is set
+    (logging only). Silently does nothing under GATES where the hierarchy
+    is absent."""
     try:
         regs = dut.user_project.u_regs
         int(regs.hpend.value)
@@ -607,11 +606,6 @@ async def _hpend_monitor(dut, counter, arm):
             stats[0] += 1
         if int(regs.data_wr.value):
             stats[1] += 1
-            if arm[0]:
-                # pulses never coincide in sim timing; force the collision so
-                # the deferred-write path is exercised (clears next edge)
-                regs.sie_buf_we.value = 1
-                arm[0] = 0
         if int(regs.hpend.value):
             counter[0] += 1
 
@@ -718,8 +712,7 @@ async def test_double_buffer(dut):
     await spi_write(dut, 6, [0x10])      # arm RX ep0
 
     collisions = [0, [0, 0]]
-    arm = [0]
-    mon = cocotb.start_soon(_hpend_monitor(dut, collisions, arm))
+    mon = cocotb.start_soon(_hpend_monitor(dut, collisions))
     dev = _payload(64, 0x30)
 
     async def write_buf1():
@@ -742,24 +735,28 @@ async def test_double_buffer(dut):
     await spi_write(dut, 9, [0])
     assert await spi_read(dut, 0x0A, 64) == _payload(64, 0x60)
 
-    # directed collision sweep if concurrent writes never hit the pending
-    # reg: keep firing 64-byte OUTs while bursting DATA writes, offset stepped
-    if collisions[0] == 0:
-        for off in range(0, 30, 7):
-            await spi_write(dut, 6, [0x10])
-            await usb_bus.send_packet(dut, usb_bus.token_bytes(0x1, 0, 0))
-            await ClockCycles(dut.clk, 6 + off)
-
-            async def burst():
-                await spi_write(dut, 0x0A, [0x5A] * 48)
-            arm[0] = 1
-            pk = cocotb.start_soon(burst())
-            await usb_bus.send_packet(dut, usb_bus.data_bytes(0x3, _payload(64, off)))
-            await _expect(dut, 0x2)
-            pk.cancel()
-            await _wait_done(dut)
-            if collisions[0]:
-                break
+    # write-port collisions: one stuffed bit per 3 RX bytes makes SIE writes
+    # advance 100 clk per 3 bytes against 96 clk per SPI DATA write, so their
+    # spacing steps through every bit-cell multiple; 4 start offsets cover
+    # the clock phase inside a bit cell. Both buffers are checked after.
+    rx_pat = ([0x7E, 0x00, 0x00] * 22)[:64]
+    for off in range(4):
+        await spi_write(dut, 9, [0])                 # HBUF is 1 here
+        await spi_write(dut, 6, [0x10])
+        host_pat = _payload(48, 0x90 + off)
+        pk = cocotb.start_soon(spi_write(dut, 0x0A, host_pat))
+        await ClockCycles(dut.clk, 200 + off)
+        await usb_bus.send_packet(dut, usb_bus.token_bytes(0x1, 0, 0))
+        await ClockCycles(dut.clk, 6)
+        await usb_bus.send_packet(dut, usb_bus.data_bytes(0x3, rx_pat))
+        await _expect(dut, 0x2)
+        await pk
+        assert await _wait_done(dut)
+        await spi_write(dut, 9, [0])
+        assert await spi_read(dut, 0x0A, 48) == host_pat, f"host write lost, off {off}"
+        await spi_write(dut, 0x0E, [0])
+        assert await spi_read(dut, 0x0A, 64) == rx_pat, f"SIE write lost, off {off}"
+        await spi_write(dut, 0x0E, [1])
     mon.cancel()
     dut._log.info("host-write collisions deferred: %d (sie_we=%d data_wr=%d)",
                   collisions[0], collisions[1][0], collisions[1][1])
@@ -910,11 +907,8 @@ async def test_sof_guard(dut):
     its exact 48000-clock period."""
     await _tb_init(dut, ctrl=0x05)
 
-    data = [i & 0xFF for i in range(64)]
-    await spi_write(dut, 9, [0])
-    for b in data:
-        await spi_write(dut, 0x0A, [b])
-    await spi_write(dut, 9, [64])
+    data = _payload(64)
+    await _fill_buffer(dut, data)
 
     await _expect(dut, 0x5)
     t1 = cocotb.utils.get_sim_time()

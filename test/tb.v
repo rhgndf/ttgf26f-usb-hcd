@@ -7,7 +7,9 @@ module tb ();
     $dumpvars(0, tb);
   end
 
-  reg clk;
+  // 48 MHz clock driven here: much faster than a cocotb Clock coroutine
+  reg clk = 1'b0;
+  always #10.417 clk = ~clk;  // 20.834 ns
   reg rst_n;
   reg ena;
   reg [7:0] ui_in;

@@ -80,12 +80,11 @@ module usb_regs (
     wire [6:0] hlen = hbuf ? len1 : len0;   // host's buffer
 
     // 128-byte packet buffer: tnt's rf_top register file, 32 words x 32 bits;
-    // buffer 0 is the low half of each word, buffer 1 the high half.
+    // buffer 0 is words 0-15, buffer 1 words 16-31 (4 bytes per word), so the
+    // SIE and the host working on different buffers never share a word and
+    // no read-during-write forwarding is needed.
     // Synchronous read: both read ports are addressed with the next-state
     // word address so the outputs always hold the word at the pointer.
-    reg  [31:0] fw_data;
-    reg  [4:0]  fw_addr;
-    reg         fw_valid;
     wire [31:0] ra_data, rb_data;
 
     // select the active port (SPI while CS_N is low, else I2C)
@@ -117,34 +116,40 @@ module usb_regs (
                            (data_rd || host_issue) ? hptr + 6'd1 : hptr;
 
     // ---- write path (RMW into the full 32-bit word) ----
-    wire [4:0] w_word  = sie_buf_we ? sptr[5:1] : hptr[5:1];
-    wire       w_buf   = sie_buf_we ? sbuf : hbuf;
-    wire       w_byte  = sie_buf_we ? sptr[0] : hptr[0];
+    wire [4:0] w_word  = sie_buf_we ? {sbuf, sptr[5:2]} : {hbuf, hptr[5:2]};
+    wire [1:0] w_lane  = sie_buf_we ? sptr[1:0] : hptr[1:0];
     wire [7:0] w_data8 = sie_buf_we ? sie_buf_wdata : host_byte;
     wire       buf_we  = sie_buf_we || host_issue;
 
-    wire [31:0] word_a = (fw_valid && fw_addr == sptr[5:1]) ? fw_data : ra_data;
-    wire [31:0] word_b = (fw_valid && fw_addr == hptr[5:1]) ? fw_data : rb_data;
-    wire [31:0] cur_word = sie_buf_we ? word_a : word_b;
-    wire [31:0] new_word = cur_word & ~(32'hff << ({w_buf, w_byte} * 8))
-                           | ({24'b0, w_data8} << ({w_buf, w_byte} * 8));
+    wire [31:0] cur_word = sie_buf_we ? ra_data : rb_data;
+    wire [31:0] new_word = {w_lane == 2'd3 ? w_data8 : cur_word[31:24],
+                            w_lane == 2'd2 ? w_data8 : cur_word[23:16],
+                            w_lane == 2'd1 ? w_data8 : cur_word[15:8],
+                            w_lane == 2'd0 ? w_data8 : cur_word[7:0]};
+
+    // AUTO_SWAP: toggle SBUF on a completed non-NAK/non-STALL op
+    wire swap_now  = sie_op_done && auto_swap && sie_res_val[6:4] == 3'b0 &&
+                     sie_res_val[3:0] != 4'ha && sie_res_val[3:0] != 4'he;
+    // next-state buffer selects (same priority as the updates below)
+    wire sbuf_next = swap_now ? ~sbuf : (wr_en && waddr == ADDR_BUF) ? wdata[1] : sbuf;
+    wire hbuf_next = hbuf_wr ? wdata[0] : hbuf;
 
     rf_top i_rf (
         .w_data  (new_word),
         .w_addr  (w_word),
         .w_ena   (buf_we),
-        .ra_addr (sptr_next[5:1]),
-        .rb_addr (hptr_next[5:1]),
+        .ra_addr ({sbuf_next, sptr_next[5:2]}),
+        .rb_addr ({hbuf_next, hptr_next[5:2]}),
         .ra_data (ra_data),
         .rb_data (rb_data),
         .clk     (clk)
     );
 
-    // SIE read data: byte of the port-A word selected by SBUF/sptr[0]
-    wire [31:0] word_a_sh = word_a >> ({sbuf, sptr[0]} * 8);
+    // SIE read data: byte sptr[1:0] of the port-A word
+    wire [31:0] word_a_sh = ra_data >> (sptr[1:0] * 8);
     assign buf_rdata = word_a_sh[7:0];
-    // host DATA read: byte of the port-B word selected by HBUF/hptr[0]
-    wire [31:0] word_b_sh = word_b >> ({hbuf, hptr[0]} * 8);
+    // host DATA read: byte hptr[1:0] of the port-B word
+    wire [31:0] word_b_sh = rb_data >> (hptr[1:0] * 8);
     wire [7:0]  host_rdata = word_b_sh[7:0];
 
     // single read port muxed by interface: SPI when CS_N low, else I2C
@@ -195,7 +200,6 @@ module usb_regs (
             hptr      <= 0;
             hpend     <= 0;
             hpend_byte <= 0;
-            fw_valid  <= 0;
             cmd_pend  <= 0;
         end else begin
 
@@ -208,13 +212,6 @@ module usb_regs (
                 hpend_byte <= wdata;
             end else if (hpend && !sie_buf_we) begin
                 hpend <= 0;
-            end
-
-            // write forwarding for read-during-write (macro uncharacterized)
-            fw_valid <= buf_we;
-            if (buf_we) begin
-                fw_addr <= w_word;
-                fw_data <= new_word;
             end
 
             // completed op disarms CMD. Placed before the register write so a
@@ -262,10 +259,7 @@ module usb_regs (
                 else      len0 <= sie_len_val;
             end
 
-            // AUTO_SWAP: toggle SBUF on a completed non-NAK/non-STALL op
-            if (sie_op_done && auto_swap &&
-                sie_res_val[6:4] == 3'b0 &&
-                sie_res_val[3:0] != 4'ha && sie_res_val[3:0] != 4'he)
+            if (swap_now)
                 sbuf <= ~sbuf;
 
             // pending host op: the SIE started it (BUSY), or host mode left
