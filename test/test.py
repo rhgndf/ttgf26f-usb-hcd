@@ -5,6 +5,7 @@ from cocotb.triggers import ClockCycles, RisingEdge, Timer
 
 import usb_bus
 
+
 async def wait_ns(ns):
     await Timer(ns, unit="ns")
 
@@ -23,30 +24,26 @@ async def spi_byte(dut, value):
     return received
 
 
-async def spi_write(dut, addr, values):
+async def _spi_xfer(dut, command, values):
+    """One CS_N-framed transaction: the command byte, then values; returns
+    the bytes received during the values."""
     dut.ui_in.value = (int(dut.ui_in.value) & ~0x07) | 0x04
     await wait_ns(200)
     dut.ui_in.value = int(dut.ui_in.value) & ~0x04
     await wait_ns(200)
-    await spi_byte(dut, addr & 0x7f)
-    for value in values:
-        await spi_byte(dut, value)
-    dut.ui_in.value = int(dut.ui_in.value) | 0x04
-    await wait_ns(200)
-
-
-async def spi_read(dut, addr, count):
-    dut.ui_in.value = (int(dut.ui_in.value) & ~0x07) | 0x04
-    await wait_ns(200)
-    dut.ui_in.value = int(dut.ui_in.value) & ~0x04
-    await wait_ns(200)
-    await spi_byte(dut, (addr & 0x7f) | 0x80)
-    result = []
-    for _ in range(count):
-        result.append(await spi_byte(dut, 0))
+    await spi_byte(dut, command)
+    result = [await spi_byte(dut, value) for value in values]
     dut.ui_in.value = int(dut.ui_in.value) | 0x04
     await wait_ns(200)
     return result
+
+
+async def spi_write(dut, addr, values):
+    await _spi_xfer(dut, addr & 0x7f, values)
+
+
+async def spi_read(dut, addr, count):
+    return await _spi_xfer(dut, (addr & 0x7f) | 0x80, [0] * count)
 
 
 async def i2c_scl(dut, value):
@@ -281,7 +278,7 @@ async def test_host_setup_handshakes(dut):
         assert pkt[1:-2] == [0xaa, 0xbb, 0xcc, 0xdd, 0x11, 0x22, 0x33, 0x44]
         if handshake is not None:
             await ClockCycles(dut.clk, 10)
-            await usb_bus.send_packet(dut, [0x80, usb_bus.pid_byte(handshake)])
+            await usb_bus.send_packet(dut, usb_bus.handshake_bytes(handshake))
 
     # ACK -> RESULT.PID = ACK
     resp = cocotb.start_soon(responder(0x2))
@@ -319,13 +316,14 @@ async def test_host_in_error_paths(dut):
     """Host IN: bad CRC -> BAD, >64 bytes -> OVERFLOW, zero length OK."""
     await _tb_init(dut, ctrl=0x01)
 
-    async def responder(packet):
+    async def responder(packet, ack=False):
         await _expect(dut, 0x9)
         await ClockCycles(dut.clk, 10)
-        if packet is not None:
-            await usb_bus.send_packet(dut, packet)
-            if packet is not None:
-                await usb_bus.recv_packet(dut)  # possibly an ACK from DUT
+        await usb_bus.send_packet(dut, packet)
+        if ack:
+            await _expect(dut, 0x2)
+        else:
+            assert await usb_bus.recv_packet(dut, limit_cycles=200) is None
 
     # corrupt CRC16 -> ERR=BAD (2), no ACK
     resp = cocotb.start_soon(
@@ -346,12 +344,7 @@ async def test_host_in_error_paths(dut):
     assert (result >> 4) & 7 == 3, f"OVERFLOW result {result:#x}"
 
     # zero-length DATA1 -> ACK, LEN 0
-    async def responder0():
-        await _expect(dut, 0x9)
-        await ClockCycles(dut.clk, 10)
-        await usb_bus.send_packet(dut, usb_bus.data_bytes(0xB, []))
-        await _expect(dut, 0x2)
-    resp = cocotb.start_soon(responder0())
+    resp = cocotb.start_soon(responder(usb_bus.data_bytes(0xB, []), ack=True))
     await spi_write(dut, 6, [0x60])
     await resp
     assert await _wait_done(dut)
@@ -379,8 +372,7 @@ async def test_host_sof(dut):
     gap_clks = (t2 - t1) / 20833.333
     assert 46000 < gap_clks < 51000, f"SOF gap {gap_clks} clk"
     # CRC5 valid: recompute over the 11 token bits
-    tok1 = pkt1[1] | ((pkt1[2] & 7) << 8)
-    assert (pkt1[2] >> 3) == usb_bus.crc5(tok1)
+    assert (pkt1[2] >> 3) == usb_bus.crc5(frame1)
 
     irq = (await spi_read(dut, 3, 1))[0]
     assert irq & 0x02, f"no SOF irq {irq:#x}"
@@ -954,12 +946,15 @@ async def test_host_timeout_window(dut):
     one starting 30 bit times after reports TIMEOUT."""
     await _tb_init(dut, ctrl=0x01)
 
-    async def in_with_delay(bit_times):
+    async def in_with_delay(bit_times, ack):
         async def responder():
             await _expect(dut, 0x9)
             await Timer(bit_times * usb_bus.BIT_PS, unit="ps")
             await usb_bus.send_packet(dut, usb_bus.data_bytes(0xB, [0xa5]))
-            await usb_bus.recv_packet(dut)  # possible ACK
+            if ack:
+                await _expect(dut, 0x2)
+            else:
+                assert await usb_bus.recv_packet(dut, limit_cycles=200) is None
         resp = cocotb.start_soon(responder())
         await spi_write(dut, 6, [0x60])
         await resp
@@ -967,13 +962,13 @@ async def test_host_timeout_window(dut):
         return (await spi_read(dut, 7, 1))[0]
 
     # 15 bit times: must succeed and ACK
-    result = await in_with_delay(15)
+    result = await in_with_delay(15, ack=True)
     assert (result >> 4) & 7 == 0 and result & 0x0f == 0xB, f"15-bit reply {result:#x}"
     assert (await spi_read(dut, 9, 1))[0] == 1
     assert await spi_read(dut, 0x0A, 1) == [0xa5]
 
     # 30 bit times: TIMEOUT (the late packet is ignored)
-    result = await in_with_delay(30)
+    result = await in_with_delay(30, ack=False)
     assert (result >> 4) & 7 == 1, f"30-bit reply {result:#x}"
 
     assert int(dut.contention_count.value) == 0

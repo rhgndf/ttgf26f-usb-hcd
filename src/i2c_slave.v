@@ -23,6 +23,9 @@ module i2c_slave (
 );
 
     // 2-FF sync + 3-sample majority glitch filter
+    function maj3(input a, input b, input c);
+        maj3 = (a & b) | (a & c) | (b & c);
+    endfunction
     reg [1:0] scl_s, sda_s;
     reg scl_f, sda_f, scl_p, sda_pp;
     always @(posedge clk) begin
@@ -36,14 +39,8 @@ module i2c_slave (
         end else begin
             scl_s <= {scl_s[0], scl};
             sda_s <= {sda_s[0], sda_in};
-            if ((scl_s[1] && scl_s[0]) || (scl_s[1] && scl_f) || (scl_s[0] && scl_f))
-                scl_f <= 1;
-            else
-                scl_f <= 0;
-            if ((sda_s[1] && sda_s[0]) || (sda_s[1] && sda_f) || (sda_s[0] && sda_f))
-                sda_f <= 1;
-            else
-                sda_f <= 0;
+            scl_f  <= maj3(scl_s[1], scl_s[0], scl_f);
+            sda_f  <= maj3(sda_s[1], sda_s[0], sda_f);
             scl_p  <= scl_f;
             sda_pp <= sda_f;
         end
@@ -68,7 +65,8 @@ module i2c_slave (
     // byte completes at the 8th SCL rising edge; stays valid while SCL is
     // high, which is when we commits
     assign wdata = {sr[6:0], sda_f};
-    wire [7:0] in_byte = wdata;
+    // register pointer auto-increments, except at DATA (0xA)
+    wire [3:0] addr_next = (addr == 4'hA) ? addr : addr + 4'd1;
     // Combinational strobes: coincident with the still-current addr
     assign we = (state == ST_RX) && scl_rise && (bit_cnt == 7) && got_ptr;
     assign re = (state == ST_TXA) && scl_rise;
@@ -98,13 +96,13 @@ module i2c_slave (
             end else begin
                 case (state)
                     ST_ADDR: if (scl_rise) begin
-                        sr <= in_byte;
+                        sr <= wdata;
                         bit_cnt <= bit_cnt + 1;
                         if (bit_cnt == 7) begin
                             bit_cnt <= 0;
-                            if (in_byte[7:1] == {5'b10110, i2c_addr}) begin
+                            if (wdata[7:1] == {5'b10110, i2c_addr}) begin
                                 state  <= ST_ACKA;
-                                rw     <= in_byte[0];
+                                rw     <= wdata[0];
                             end else begin
                                 state <= ST_IDLE; // not us
                             end
@@ -130,17 +128,16 @@ module i2c_slave (
                     end
 
                     ST_RX: if (scl_rise) begin
-                        sr <= in_byte;
+                        sr <= wdata;
                         bit_cnt <= bit_cnt + 1;
                         if (bit_cnt == 7) begin
                             bit_cnt <= 0;
                             state   <= ST_ACKA;
                             if (!got_ptr) begin
                                 got_ptr <= 1;
-                                addr    <= in_byte[3:0];
+                                addr    <= wdata[3:0];
                             end else begin
-                                if (addr != 4'hA)
-                                    addr <= addr + 1;
+                                addr <= addr_next;
                             end
                         end
                     end
@@ -164,8 +161,7 @@ module i2c_slave (
                         if (scl_rise) begin
                             // The ninth clock completes the byte even for a NAK.
                             master_ack <= !sda_f;
-                            if (addr != 4'hA)
-                                addr <= addr + 1;
+                            addr <= addr_next;
                         end
                         if (scl_fall) begin
                             if (master_ack) begin

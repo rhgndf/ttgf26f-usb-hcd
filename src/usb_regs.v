@@ -76,7 +76,8 @@ module usb_regs (
     reg [6:0] len0, len1;
     reg [5:0] sptr, hptr;
 
-    assign len_reg = sbuf ? len1 : len0;
+    assign len_reg = sbuf ? len1 : len0;    // SIE's buffer
+    wire [6:0] hlen = hbuf ? len1 : len0;   // host's buffer
 
     // 128-byte packet buffer: tnt's rf_top register file, 32 words x 32 bits;
     // buffer 0 is the low half of each word, buffer 1 the high half.
@@ -159,7 +160,7 @@ module usb_regs (
             ADDR_CMD:    rdata_r = {cmd_any, cmd_data1, cmd_op, cmd_ep};
             ADDR_RESULT: rdata_r = result;
             ADDR_TOKEN:  rdata_r = token;
-            ADDR_LEN:    rdata_r = {1'b0, hbuf ? len1 : len0};
+            ADDR_LEN:    rdata_r = {1'b0, hlen};
             ADDR_DATA:   rdata_r = host_rdata;
             ADDR_FL:     rdata_r = frame[7:0];
             ADDR_FH:     rdata_r = {5'b0, frame[10:8]};

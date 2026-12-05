@@ -55,6 +55,12 @@ module usb_sie (
     // rxactive (the end of the reply's SYNC): a reply whose SYNC starts more
     // than ~17 bit times after our SE0->J times out (USB 2.0 7.1.19.1: 16-18)
     localparam [6:0] TIMEOUT = 7'd98;
+    // packet IDs
+    localparam [3:0] PID_OUT = 4'h1, PID_IN = 4'h9, PID_SOF = 4'h5, PID_SETUP = 4'hd,
+                     PID_DATA0 = 4'h3, PID_DATA1 = 4'hb,
+                     PID_ACK = 4'h2, PID_NAK = 4'ha, PID_STALL = 4'he;
+    // CMD.OP (device: OP_SETUP = 0 means nothing armed)
+    localparam [1:0] OP_SETUP = 2'd0, OP_OUT = 2'd1, OP_IN = 2'd2, OP_STALL = 2'd3;
     // RESULT.ERR codes
     localparam [2:0] ERR_OK = 3'd0, ERR_TIMEOUT = 3'd1, ERR_BAD = 3'd2,
                      ERR_OVERFLOW = 3'd3, ERR_UNEXPECTED = 3'd4;
@@ -172,8 +178,9 @@ module usb_sie (
     assign irq_set = {irq_hi, op_done};
     assign res_wr = op_done;
     wire ep_hit    = (tok_ep == cmd_ep);
-    wire dev_rx_ok = (rx_pid == 4'hd) ? (cmd_op != 0)
-                                      : (cmd_op == 1 && (cmd_any || ep_hit));
+    // SETUP is accepted whenever any op is armed
+    wire dev_rx_ok = (rx_pid == PID_SETUP) ? (cmd_op != OP_SETUP)
+                                           : (cmd_op == OP_OUT && (cmd_any || ep_hit));
     assign buf_wdata = rx_byte;
 
     // Queue a packet for transmission.
@@ -417,31 +424,31 @@ module usb_sie (
                             // host has moved on (possibly to another device)
                             tstate <= S_IDLE;
                             rx_accept <= 0;
-                            if (rx_pid == 4'h5) begin
+                            if (rx_pid == PID_SOF) begin
                                 frame <= {rx_byte[2:0], tok_lo};
                                 irq_hi[1] <= 1;
                             end else if (tok_addr == addr_reg) begin
                                 tok_wr <= 1;
                                 tok_pid <= rx_pid;
                                 pend_iso <= iso && ep_hit &&
-                                            (rx_pid == 4'h1 || rx_pid == 4'h9);
+                                            (rx_pid == PID_OUT || rx_pid == PID_IN);
 
-                                if (rx_pid == 4'h9) begin
-                                    if (cmd_op == 2 && ep_hit) begin
-                                        tx_job(TK_DATA, cmd_data1 ? 4'hb : 4'h3, 11'd0, len_reg);
+                                if (rx_pid == PID_IN) begin
+                                    if (cmd_op == OP_IN && ep_hit) begin
+                                        tx_job(TK_DATA, cmd_data1 ? PID_DATA1 : PID_DATA0, 11'd0, len_reg);
                                         tstate <= S_DEVACK;
                                         tim <= 0;
                                     end else begin
                                         // isochronous endpoint: never a handshake
                                         if (!(iso && ep_hit))
-                                            tx_job(TK_HS, (cmd_op == 3 && ep_hit) ? 4'he : 4'ha, 11'd0, 7'd0);
+                                            tx_job(TK_HS, (cmd_op == OP_STALL && ep_hit) ? PID_STALL : PID_NAK, 11'd0, 7'd0);
                                         irq_hi[3] <= 1;
                                     end
-                                end else if (rx_pid == 4'h1 || rx_pid == 4'hd) begin
+                                end else if (rx_pid == PID_OUT || rx_pid == PID_SETUP) begin
                                     // SETUP never NAKed: unarmed -> no handshake
-                                    pend_hs <= dev_rx_ok              ? 4'h2 :
-                                               (rx_pid == 4'hd)       ? 4'h0 :
-                                               (cmd_op == 3 && ep_hit) ? 4'he : 4'ha;
+                                    pend_hs <= dev_rx_ok                      ? PID_ACK :
+                                               (rx_pid == PID_SETUP)          ? 4'h0 :
+                                               (cmd_op == OP_STALL && ep_hit) ? PID_STALL : PID_NAK;
                                     rx_accept <= dev_rx_ok;
                                     if (dev_rx_ok) bufptr_clr <= 1;
                                     else           irq_hi[3] <= 1;
@@ -449,20 +456,20 @@ module usb_sie (
                                     tim <= 0;
                                 end
                             end
-                        end else if ((rx_pid == 4'h3 || rx_pid == 4'hb) && tstate == S_DEVDATA) begin
+                        end else if ((rx_pid == PID_DATA0 || rx_pid == PID_DATA1) && tstate == S_DEVDATA) begin
                             // data phase of OUT/SETUP
                             rx_accept <= 0;
                             tstate <= S_IDLE;
                             if (rxcnt >= 3 && crc == 16'hb001) begin
-                                if (pend_hs == 4'h2) begin
+                                if (pend_hs == PID_ACK) begin
                                     len_wr <= 1;
-                                    res_val <= {(rx_pid == 4'hb), 3'b0, tok_pid};
+                                    res_val <= {(rx_pid == PID_DATA1), 3'b0, tok_pid};
                                     op_done <= 1;
                                 end
                                 if (!pend_iso && pend_hs != 4'h0)
                                     tx_job(TK_HS, pend_hs, 11'd0, 7'd0);
                             end
-                        end else if (rx_pid == 4'h2 && tstate == S_DEVACK) begin
+                        end else if (rx_pid == PID_ACK && tstate == S_DEVACK) begin
                             op_done <= 1;
                             res_val <= {4'b0, tok_pid};
                             tstate <= S_IDLE;
@@ -478,19 +485,19 @@ module usb_sie (
                     if (!rx_pid_ok || rx_err) begin
                         // PID check, bit-stuff or line error
                         res_val <= {1'b0, ERR_BAD, 4'h0};
-                    end else if (rx_pid == 4'ha || rx_pid == 4'he ||
-                                 (rx_pid == 4'h2 && cmd_op != 2'd2)) begin
+                    end else if (rx_pid == PID_NAK || rx_pid == PID_STALL ||
+                                 (rx_pid == PID_ACK && cmd_op != OP_IN)) begin
                         // NAK / STALL, or ACK to SETUP/OUT
                         res_val <= {4'b0, rx_pid};
-                    end else if ((rx_pid == 4'h3 || rx_pid == 4'hb) && cmd_op == 2'd2) begin
+                    end else if ((rx_pid == PID_DATA0 || rx_pid == PID_DATA1) && cmd_op == OP_IN) begin
                         // IN data
                         if (rxcnt > 67) begin
                             res_val <= {1'b0, ERR_OVERFLOW, rx_pid};
                         end else if (rxcnt >= 3 && crc == 16'hb001) begin
                             len_wr <= 1;
                             if (!iso)
-                                tx_job(TK_HS, 4'h2, 11'd0, 7'd0);
-                            res_val <= {(rx_pid == 4'hb), ERR_OK, rx_pid};
+                                tx_job(TK_HS, PID_ACK, 11'd0, 7'd0);
+                            res_val <= {(rx_pid == PID_DATA1), ERR_OK, rx_pid};
                         end else begin
                             res_val <= {1'b0, ERR_BAD, 4'h0};
                         end
@@ -508,30 +515,30 @@ module usb_sie (
                     // !tx_ours: let the previous packet's tx_done be seen
                     // first (tx_job clears it), else e.g. IRQ.SOF is lost
                     if (ctrl[0] && !busy && sof_pending && !drv_oe && !txv && !tx_ours) begin
-                        tx_job(TK_TOKEN, 4'h5, frame, 7'd0);
+                        tx_job(TK_TOKEN, PID_SOF, frame, 7'd0);
                         sof_pending <= 0;
-                    end else if (ctrl[0] && cmd_pend && cmd_op != 3 && !drv_oe && !txv &&
+                    end else if (ctrl[0] && cmd_pend && cmd_op != OP_STALL && !drv_oe && !txv &&
                                  !tx_ours && (!ctrl[2] || sof_timer < 16'd44928) &&
                                  !busy) begin
                         busy <= 1;
-                        tx_job(TK_TOKEN, cmd_op == 2 ? 4'h9 : (cmd_op == 0 ? 4'hd : 4'h1),
+                        tx_job(TK_TOKEN, cmd_op == OP_IN ? PID_IN : cmd_op == OP_SETUP ? PID_SETUP : PID_OUT,
                                {cmd_ep, addr_reg}, 7'd0);
                         // only IN may write the buffer (OUT/SETUP keep their
                         // TX data for a retry whatever the device answers)
-                        rx_accept <= (cmd_op == 2'd2);
+                        rx_accept <= (cmd_op == OP_IN);
                         bufptr_clr <= 1;
                     end
                     // host token done -> chain data packet or wait for IN response
                     if (busy && tx_done) begin
-                        if (tx_pid == 4'h9) begin
+                        if (tx_pid == PID_IN) begin
                             tstate <= S_WAIT;
                             tim <= 0;
-                        end else if (tx_pid == 4'hd || tx_pid == 4'h1) begin
+                        end else if (tx_pid == PID_SETUP || tx_pid == PID_OUT) begin
                             // SETUP data is always DATA0
-                            tx_job(TK_DATA, (cmd_data1 && tx_pid == 4'h1) ? 4'hb : 4'h3,
+                            tx_job(TK_DATA, (cmd_data1 && tx_pid == PID_OUT) ? PID_DATA1 : PID_DATA0,
                                    11'd0, len_reg);
-                        end else if (tx_pid == 4'h3 || tx_pid == 4'hb) begin
-                            if (iso && cmd_op == 2'b01) begin
+                        end else if (tx_pid == PID_DATA0 || tx_pid == PID_DATA1) begin
+                            if (iso && cmd_op == OP_OUT) begin
                                 // iso OUT: no handshake expected
                                 busy <= 0;
                                 rx_accept <= 0;
@@ -543,7 +550,7 @@ module usb_sie (
                             end
                         end
                     end
-                    if (tx_done && tx_pid == 4'h5)
+                    if (tx_done && tx_pid == PID_SOF)
                         irq_hi[1] <= 1;
                 end
                 S_WAIT, S_DEVACK: begin

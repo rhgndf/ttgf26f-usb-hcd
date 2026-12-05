@@ -81,8 +81,9 @@ module spi_slave (
                         if (wdata[7])
                             load_next <= 1; // first read byte
                     end else begin
+                        // auto-increment, except at DATA (0xA)
                         if (addr != 4'hA)
-                            addr <= addr + 1;
+                            addr <= addr + 4'd1;
                         if (rd_op)
                             load_next <= 1;
                     end
