@@ -260,6 +260,9 @@ async def test_device_setup_out(dut):
     assert (await spi_read(dut, 8, 1))[0] == 0xD0
     assert (await spi_read(dut, 9, 1))[0] == 8
     assert await spi_read(dut, 0x0A, 8) == setup_data
+    # packets after an idle bus are not line-state changes
+    irq = (await spi_read(dut, 3, 1))[0]
+    assert not (irq & 0x04), f"LINE irq from packet traffic {irq:#x}"
     assert int(dut.contention_count.value) == 0
 
 
