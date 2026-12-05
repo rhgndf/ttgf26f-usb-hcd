@@ -164,8 +164,10 @@ static int tt_read(struct ttusb *tt, u8 reg, u8 *val, size_t n)
 	return spi_write_then_read(tt->spi, &cmd, 1, val, n);
 }
 
-/* Fill the packet buffer: LEN and DATA are adjacent, so one burst sets
- * the length (which rewinds the pointer) and streams the bytes. */
+/*
+ * Fill the packet buffer: LEN and DATA are adjacent, so one burst sets
+ * the length (which rewinds the pointer) and streams the bytes.
+ */
 static int tt_load_packet(struct ttusb *tt, const u8 *data, unsigned int len)
 {
 	tt->txbuf[0] = TT_LEN;
@@ -342,9 +344,11 @@ static int ttusb_select_and_start(struct usb_hcd *hcd)
 
 #define TT_MORE		1	/* the URB needs more packets */
 
-/* The URB's data stage is complete: finish it, or run the status stage
+/*
+ * The URB's data stage is complete: finish it, or run the status stage
  * (also after a short read; usbcore turns a short transfer into
- * -EREMOTEIO if the URB has URB_SHORT_NOT_OK). */
+ * -EREMOTEIO if the URB has URB_SHORT_NOT_OK).
+ */
 static int ttusb_data_done(struct urb *urb)
 {
 	struct ttusb_ep *tep = urb->ep->hcpriv;
@@ -355,8 +359,10 @@ static int ttusb_data_done(struct urb *urb)
 	return TT_MORE;
 }
 
-/* Account for a finished transaction (RESULT and the received LEN) and
- * return TT_MORE or the URB's completion status. */
+/*
+ * Account for a finished transaction (RESULT and the received LEN) and
+ * return TT_MORE or the URB's completion status.
+ */
 static int ttusb_packet_done(struct ttusb *tt, struct urb *urb, u8 result,
 			     u8 rxlen)
 {
@@ -373,8 +379,10 @@ static int ttusb_packet_done(struct ttusb *tt, struct urb *urb, u8 result,
 			return -EOVERFLOW;
 		if (++tep->retries >= TT_ERR_RETRIES)
 			return err == ERR_TIMEOUT ? -ETIME : -EPROTO;
-		/* retry in the next frame: a device that is still
-		 * re-arming can miss a SETUP several times in a row */
+		/*
+		 * retry in the next frame: a device that is still
+		 * re-arming can miss a SETUP several times in a row
+		 */
 		tep->wait_frame = tt->frame + 1;
 		return TT_MORE;
 	}
@@ -439,9 +447,11 @@ static int ttusb_packet_done(struct ttusb *tt, struct urb *urb, u8 result,
 	}
 }
 
-/* A transaction finished (IRQ.DONE). Its result is accounted for even if
+/*
+ * A transaction finished (IRQ.DONE). Its result is accounted for even if
  * the URB was unlinked meanwhile, so the data toggles stay in step with
- * the device. */
+ * the device.
+ */
 static void ttusb_xfer_done(struct usb_hcd *hcd, u8 result, u8 rxlen)
 {
 	struct ttusb *tt = hcd_to_tt(hcd);
@@ -687,7 +697,7 @@ static int ttusb_urb_enqueue(struct usb_hcd *hcd, struct urb *urb,
 	int ret;
 
 	if (usb_pipeisoc(urb->pipe))
-		return -ENOSYS;
+		return -EINVAL;		/* isochronous is not supported */
 	if (usb_endpoint_maxp(&urb->ep->desc) > TT_MAXP)
 		return -EMSGSIZE;
 	if (urb->transfer_buffer_length && !urb->transfer_buffer)
