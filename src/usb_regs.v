@@ -79,13 +79,9 @@ module usb_regs (
     assign len_reg = sbuf ? len1 : len0;    // SIE's buffer
     wire [6:0] hlen = hbuf ? len1 : len0;   // host's buffer
 
-    // 128-byte packet buffer: tnt's rf_top register file, 32 words x 32 bits;
-    // buffer 0 is words 0-15, buffer 1 words 16-31 (4 bytes per word), so the
-    // SIE and the host working on different buffers never share a word and
-    // no read-during-write forwarding is needed.
-    // Synchronous read: both read ports are addressed with the next-state
-    // word address so the outputs always hold the word at the pointer.
-    wire [31:0] ra_data, rb_data;
+    // 128-byte packet buffer in a single-port SRAM (pkt_ram): buffer b is
+    // bytes {b, ptr}. Each register (sie_q, host_q) holds the byte at its
+    // pointer while *_ok is set; see "packet buffer" below.
 
     // select the active port (SPI while CS_N is low, else I2C)
     wire        sel_a = a_active;
@@ -115,18 +111,6 @@ module usb_regs (
     wire [5:0] hptr_next = hptr_clr ? 6'd0 :
                            (data_rd || host_issue) ? hptr + 6'd1 : hptr;
 
-    // ---- write path (RMW into the full 32-bit word) ----
-    wire [4:0] w_word  = sie_buf_we ? {sbuf, sptr[5:2]} : {hbuf, hptr[5:2]};
-    wire [1:0] w_lane  = sie_buf_we ? sptr[1:0] : hptr[1:0];
-    wire [7:0] w_data8 = sie_buf_we ? sie_buf_wdata : host_byte;
-    wire       buf_we  = sie_buf_we || host_issue;
-
-    wire [31:0] cur_word = sie_buf_we ? ra_data : rb_data;
-    wire [31:0] new_word = {w_lane == 2'd3 ? w_data8 : cur_word[31:24],
-                            w_lane == 2'd2 ? w_data8 : cur_word[23:16],
-                            w_lane == 2'd1 ? w_data8 : cur_word[15:8],
-                            w_lane == 2'd0 ? w_data8 : cur_word[7:0]};
-
     // AUTO_SWAP: toggle SBUF on a completed non-NAK/non-STALL op
     wire swap_now  = sie_op_done && auto_swap && sie_res_val[6:4] == 3'b0 &&
                      sie_res_val[3:0] != 4'ha && sie_res_val[3:0] != 4'he;
@@ -134,23 +118,58 @@ module usb_regs (
     wire sbuf_next = swap_now ? ~sbuf : (wr_en && waddr == ADDR_BUF) ? wdata[1] : sbuf;
     wire hbuf_next = hbuf_wr ? wdata[0] : hbuf;
 
-    rf_top i_rf (
-        .w_data  (new_word),
-        .w_addr  (w_word),
-        .w_ena   (buf_we),
-        .ra_addr ({sbuf_next, sptr_next[5:2]}),
-        .rb_addr ({hbuf_next, hptr_next[5:2]}),
-        .ra_data (ra_data),
-        .rb_data (rb_data),
-        .clk     (clk)
+    // ---- packet buffer ----
+    // One SRAM access per clock: SIE write, else host write, else a read
+    // that refills sie_q or host_q. The read is sampled at the next edge
+    // and its data captured at the one after; a pointer move or a write to
+    // the same byte in between kills it (and the register) so it is redone.
+    // Refill takes 2-3 clocks: the SIE needs its byte >=32 clocks after
+    // moving the pointer, the SPI port 6 (SCK <= clk/12).
+    wire [6:0] s_addr = {sbuf, sptr};
+    wire [6:0] h_addr = {hbuf, hptr};
+
+    reg        sie_ok, host_ok;     // sie_q / host_q valid
+    reg        sie_rd, host_rd;     // read sampled at the last edge
+    reg  [7:0] sie_q, host_q;
+
+    wire       ram_wr   = sie_buf_we || host_issue;
+    wire       rd_sie   = !ram_wr && !sie_ok && !sie_rd;
+    wire       rd_host  = !ram_wr && !rd_sie && !host_ok && !host_rd;
+    wire [6:0] ram_a    = sie_buf_we ? s_addr : host_issue ? h_addr :
+                          rd_sie ? s_addr : h_addr;
+    wire [7:0] ram_q;
+
+    wire kill_sie  = sbuf_next != sbuf || sptr_next != sptr ||
+                     (ram_wr && ram_a == s_addr);
+    wire kill_host = hbuf_next != hbuf || hptr_next != hptr ||
+                     (ram_wr && ram_a == h_addr);
+
+    pkt_ram i_ram (
+        .clk  (clk),
+        .cen  (!rst_n || !(ram_wr || rd_sie || rd_host)),
+        .gwen (!ram_wr),
+        .a    (ram_a),
+        .d    (sie_buf_we ? sie_buf_wdata : host_byte),
+        .q    (ram_q)
     );
 
-    // SIE read data: byte sptr[1:0] of the port-A word
-    wire [31:0] word_a_sh = ra_data >> (sptr[1:0] * 8);
-    assign buf_rdata = word_a_sh[7:0];
-    // host DATA read: byte hptr[1:0] of the port-B word
-    wire [31:0] word_b_sh = rb_data >> (hptr[1:0] * 8);
-    wire [7:0]  host_rdata = word_b_sh[7:0];
+    always @(posedge clk) begin
+        if (!rst_n) begin
+            sie_ok  <= 0;
+            host_ok <= 0;
+            sie_rd  <= 0;
+            host_rd <= 0;
+        end else begin
+            sie_rd  <= rd_sie && !kill_sie;
+            host_rd <= rd_host && !kill_host;
+            sie_ok  <= !kill_sie && (sie_ok || sie_rd);
+            host_ok <= !kill_host && (host_ok || host_rd);
+        end
+        if (sie_rd)  sie_q  <= ram_q;
+        if (host_rd) host_q <= ram_q;
+    end
+
+    assign buf_rdata = sie_q;
 
     // single read port muxed by interface: SPI when CS_N low, else I2C
     reg [7:0] rdata_r;
@@ -166,7 +185,7 @@ module usb_regs (
             ADDR_RESULT: rdata_r = result;
             ADDR_TOKEN:  rdata_r = token;
             ADDR_LEN:    rdata_r = {1'b0, hlen};
-            ADDR_DATA:   rdata_r = host_rdata;
+            ADDR_DATA:   rdata_r = host_q;
             ADDR_FL:     rdata_r = frame[7:0];
             ADDR_FH:     rdata_r = {5'b0, frame[10:8]};
             ADDR_BUF:    rdata_r = {4'b0, iso, auto_swap, sbuf, 1'b0};
@@ -267,7 +286,5 @@ module usb_regs (
                 cmd_pend <= 0;
         end
     end
-
-    wire _unused = &{word_a_sh[31:8], word_b_sh[31:8], 1'b0};
 
 endmodule

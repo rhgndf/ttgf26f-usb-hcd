@@ -22,7 +22,7 @@ project:
     - "usb_regs.v"
     - "spi_slave.v"
     - "i2c_slave.v"
-    - "rf_top.v"
+    - "pkt_ram.v"
     - "usb_fs_phy.v"
 
 # The pinout of your project. Leave unused pins blank. DO NOT delete or add any pins.

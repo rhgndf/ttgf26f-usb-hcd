@@ -70,6 +70,27 @@ module cosim_top (
         .ena(1'b1), .clk(clk), .rst_n(rst_n)
     );
 
+    // packet-buffer refill timing (test/pkt_buf_check.v)
+    pkt_buf_check u_h_buf_check (
+        .clk(clk),
+        .sie_take(u_h.u_sie.txv && u_h.u_sie.utmi_txready &&
+                  u_h.u_sie.tx_is_data && u_h.u_sie.tx_rem > 8'd2),
+        .sie_ok(u_h.u_regs.sie_ok),
+        .spi_take(u_h.u_spi.cs_low && u_h.u_spi.sck_fall &&
+                  u_h.u_spi.load_next && u_h.u_spi.addr == 4'hA),
+        .host_ok(u_h.u_regs.host_ok)
+    );
+
+    pkt_buf_check u_d_buf_check (
+        .clk(clk),
+        .sie_take(u_d.u_sie.txv && u_d.u_sie.utmi_txready &&
+                  u_d.u_sie.tx_is_data && u_d.u_sie.tx_rem > 8'd2),
+        .sie_ok(u_d.u_regs.sie_ok),
+        .spi_take(u_d.u_spi.cs_low && u_d.u_spi.sck_fall &&
+                  u_d.u_spi.load_next && u_d.u_spi.addr == 4'hA),
+        .host_ok(u_d.u_regs.host_ok)
+    );
+
     assign h_cipo = h_uio_out[5];
     assign d_cipo = d_uio_out[5];
     assign h_int  = h_uo[0];

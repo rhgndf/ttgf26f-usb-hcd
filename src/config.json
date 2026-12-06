@@ -16,6 +16,33 @@
   "PL_TARGET_DENSITY_PCT": 60,
   "SYNTH_STRATEGY": "AREA 1",
 
+  "//": "Packet buffer: Open Circuit Design's 3.3 V SRAM macro (macro/README.md),",
+  "//": "lower left with its pins facing up. Its power pins are Metal3 pads along",
+  "//": "its edges; wide Metal4 stripes (pdn_cfg.tcl) run over it and drop vias",
+  "//": "onto the pads they cross.",
+  "MACROS": {
+    "gf180mcu_ocd_ip_sram__sram256x8m8wm1": {
+      "instances": {
+        "u_regs.i_ram.i_sram": {"location": [5, 5], "orientation": "S"}
+      },
+      "gds": ["dir::../macro/gf180mcu_ocd_ip_sram__sram256x8m8wm1/gf180mcu_ocd_ip_sram__sram256x8m8wm1.gds"],
+      "lef": ["dir::../macro/gf180mcu_ocd_ip_sram__sram256x8m8wm1/gf180mcu_ocd_ip_sram__sram256x8m8wm1.lef"],
+      "vh": ["dir::../macro/gf180mcu_ocd_ip_sram__sram256x8m8wm1/gf180mcu_ocd_ip_sram__sram256x8m8wm1__blackbox_pp.v"],
+      "spice": ["dir::../macro/gf180mcu_ocd_ip_sram__sram256x8m8wm1/gf180mcu_ocd_ip_sram__sram256x8m8wm1.spice"],
+      "lib": {
+        "*_tt_025C_3v30": ["dir::../macro/gf180mcu_ocd_ip_sram__sram256x8m8wm1/gf180mcu_ocd_ip_sram__sram256x8m8wm1__tt_025C_3v30.lib"],
+        "*_ss_125C_3v00": ["dir::../macro/gf180mcu_ocd_ip_sram__sram256x8m8wm1/gf180mcu_ocd_ip_sram__sram256x8m8wm1__ss_125C_3v00.lib"],
+        "*_ff_n40C_3v60": ["dir::../macro/gf180mcu_ocd_ip_sram__sram256x8m8wm1/gf180mcu_ocd_ip_sram__sram256x8m8wm1__ff_n40C_3v60.lib"]
+      }
+    }
+  },
+  "PDN_MACRO_CONNECTIONS": ["u_regs.i_ram.i_sram VPWR VGND VDD VSS"],
+  "PDN_CFG": "dir::pdn_cfg.tcl",
+  "PDN_VWIDTH": 6.0,
+  "PDN_VSPACING": 2.0,
+  "PDN_VPITCH": 28.92,
+  "PDN_VOFFSET": 4.0,
+
   "//": "CLOCK_PERIOD - Increase this in case you are getting setup time violations.",
   "//": "The value is in nanoseconds, so 20ns == 50MHz.",
   "CLOCK_PERIOD": 20,
@@ -58,8 +85,6 @@
 
   "FP_IO_HLENGTH": 2,
   "FP_IO_VLENGTH": 2,
-
-  "FP_PDN_VPITCH": 38.87,
 
   "//": "Clock",
   "RUN_CTS": 1,

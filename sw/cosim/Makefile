@@ -7,7 +7,8 @@
 
 VERILATOR ?= verilator
 SRC_DIR   := ../../src
-RTL       := $(addprefix $(SRC_DIR)/,project.v usb_regs.v spi_slave.v i2c_slave.v usb_sie.v rf_top.v usb_fs_phy.v)
+RTL       := $(addprefix $(SRC_DIR)/,project.v usb_regs.v spi_slave.v i2c_slave.v usb_sie.v pkt_ram.v usb_fs_phy.v) \
+             $(addprefix ../../test/,sram_model.v pkt_buf_check.v)
 TOP_V     := cosim_top.v
 CPP       := main.cpp sim.cpp gadget.cpp selftest.cpp transport.cpp
 HDR       := sim.h gadget.h selftest.h transport.h

@@ -48,6 +48,18 @@ module tb ();
       .clk(clk), .rst_n(rst_n)
   );
 
+`ifndef GL_TEST
+  pkt_buf_check buf_check (
+      .clk(clk),
+      .sie_take(user_project.u_sie.txv && user_project.u_sie.utmi_txready &&
+                user_project.u_sie.tx_is_data && user_project.u_sie.tx_rem > 8'd2),
+      .sie_ok(user_project.u_regs.sie_ok),
+      .spi_take(user_project.u_spi.cs_low && user_project.u_spi.sck_fall &&
+                user_project.u_spi.load_next && user_project.u_spi.addr == 4'hA),
+      .host_ok(user_project.u_regs.host_ok)
+  );
+`endif
+
   always @(posedge clk) begin
     if (!rst_n)
       contention_count <= 0;
