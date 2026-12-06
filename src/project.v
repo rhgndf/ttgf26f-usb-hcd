@@ -41,8 +41,18 @@ module tt_um_rhgndf_usb_hcd (
     wire [6:0] sie_len_val;
     wire usb_tx_dp, usb_tx_dm, usb_tx_oe, usb_tx_active;
 
+    // Reset: asserted asynchronously, released two clocks after rst_n rises,
+    // so every flop's synchronous reset is a register-to-register path
+    // rather than rst_n's input delay plus its fanout tree.
+    reg [1:0] rst_s;
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) rst_s <= 2'b00;
+        else        rst_s <= {rst_s[0], 1'b1};
+    end
+    wire rst_ni = rst_s[1];
+
     spi_slave u_spi (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_ni),
         .sck(ui_in[0]), .copi(ui_in[1]), .cs_n(ui_in[2]),
         .cipo(spi_cipo), .active(spi_active),
         .addr(spi_addr), .wdata(spi_wdata), .we(spi_we), .re(spi_re),
@@ -50,14 +60,14 @@ module tt_um_rhgndf_usb_hcd (
     );
 
     i2c_slave u_i2c (
-        .clk(clk), .rst_n(rst_n), .scl(ui_in[3]), .sda_in(uio_in[4]),
+        .clk(clk), .rst_n(rst_ni), .scl(ui_in[3]), .sda_in(uio_in[4]),
         .i2c_addr(ui_in[5:4]), .sda_oe(i2c_sda_oe),
         .addr(i2c_addr), .wdata(i2c_wdata), .we(i2c_we), .re(i2c_re),
         .rdata(i2c_rdata)
     );
 
     usb_regs u_regs (
-        .clk(clk), .rst_n(rst_n),
+        .clk(clk), .rst_n(rst_ni),
         .a_active(spi_active), .a_addr(spi_addr), .a_wdata(spi_wdata),
         .a_we(spi_we), .a_re(spi_re), .a_rdata(spi_rdata),
         .b_addr(i2c_addr), .b_wdata(i2c_wdata), .b_we(i2c_we),
@@ -79,7 +89,7 @@ module tt_um_rhgndf_usb_hcd (
     );
 
     usb_sie u_sie (
-        .clk(clk), .rst_n(rst_n), .dp_in(uio_in[0]), .dm_in(uio_in[1]),
+        .clk(clk), .rst_n(rst_ni), .dp_in(uio_in[0]), .dm_in(uio_in[1]),
         .ctrl(ctrl), .addr_reg(target_addr), .cmd_ep(cmd_ep),
         .cmd_op(cmd_op), .cmd_data1(cmd_data1), .cmd_any(cmd_any),
         .cmd_pend(cmd_pend),

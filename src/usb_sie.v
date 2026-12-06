@@ -71,16 +71,9 @@ module usb_sie (
     reg  [7:0] txd;          // utmi_data_out_i
     reg        txv;          // utmi_txvalid_i
 
-    // PHY reset: async assert, synchronous release (2-flop)
-    reg [1:0] phy_rs;
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) phy_rs <= 2'b00;
-        else        phy_rs <= {phy_rs[0], 1'b1};
-    end
-
     usb_fs_phy u_phy (
         .clk_i              (clk),
-        .rst_i              (~phy_rs[1]),
+        .rst_i              (~rst_n),           // synchronised in project.v
         .utmi_data_out_i    (txd),
         .utmi_txvalid_i     (txv),
         .utmi_op_mode_i     (2'b00),

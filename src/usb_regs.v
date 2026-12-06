@@ -93,6 +93,7 @@ module usb_regs (
     wire data_wr = wr_en && (waddr == ADDR_DATA);
     wire data_rd = rd_en && (waddr == ADDR_DATA);
     wire len_wr  = wr_en && (waddr == ADDR_LEN);
+    wire buf_wr  = wr_en && (waddr == ADDR_BUF);
     wire hbuf_wr = wr_en && (waddr == ADDR_HBUF);
 
     // ---- pointers ----
@@ -115,8 +116,6 @@ module usb_regs (
     wire swap_now  = sie_op_done && auto_swap && sie_res_val[6:4] == 3'b0 &&
                      sie_res_val[3:0] != 4'ha && sie_res_val[3:0] != 4'he;
     // next-state buffer selects (same priority as the updates below)
-    wire sbuf_next = swap_now ? ~sbuf : (wr_en && waddr == ADDR_BUF) ? wdata[1] : sbuf;
-    wire hbuf_next = hbuf_wr ? wdata[0] : hbuf;
 
     // ---- packet buffer ----
     // One SRAM access per clock: SIE write, else host write, else a read
@@ -133,16 +132,24 @@ module usb_regs (
     reg  [7:0] sie_q, host_q;
 
     wire       ram_wr   = sie_buf_we || host_issue;
-    wire       rd_sie   = !ram_wr && !sie_ok && !sie_rd;
-    wire       rd_host  = !ram_wr && !rd_sie && !host_ok && !host_rd;
-    wire [6:0] ram_a    = sie_buf_we ? s_addr : host_issue ? h_addr :
-                          rd_sie ? s_addr : h_addr;
+    wire       sie_want = !sie_ok && !sie_rd;
+    wire       rd_sie   = !ram_wr && sie_want;
+    wire       rd_host  = !ram_wr && !sie_want && !host_ok && !host_rd;
+    // the SIE's address for its writes and refills, else the host's
+    wire       a_sie    = sie_buf_we || (!host_issue && sie_want);
+    wire [6:0] ram_a    = a_sie ? s_addr : h_addr;
     wire [7:0] ram_q;
 
-    wire kill_sie  = sbuf_next != sbuf || sptr_next != sptr ||
-                     (ram_wr && ram_a == s_addr);
-    wire kill_host = hbuf_next != hbuf || hptr_next != hptr ||
-                     (ram_wr && ram_a == h_addr);
+    // a pointer move or a write to the byte a register holds kills it;
+    // spelled out rather than as *_next != * and ram_a == *_addr, which
+    // put the pointer adders and the address mux on the path
+    wire same_a    = s_addr == h_addr;
+    wire kill_sie  = swap_now || (buf_wr && wdata[1] != sbuf) ||
+                     (sie_bufptr_clr ? sptr != 6'd0 : sie_buf_inc) ||
+                     sie_buf_we || (host_issue && same_a);
+    wire kill_host = (hbuf_wr && wdata[0] != hbuf) ||
+                     (hptr_clr ? hptr != 6'd0 : data_rd) ||
+                     host_issue || (sie_buf_we && same_a);
 
     pkt_ram i_ram (
         .clk  (clk),
