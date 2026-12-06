@@ -97,8 +97,15 @@ module usb_regs (
     always @(posedge clk) begin
         waddr <= raddr;
         wdata <= sel_a ? a_wdata : b_wdata;
-        wr_en <= rst_n && (sel_a ? a_we : b_we);
-        rd_en <= rst_n && (sel_a ? a_re : b_re);
+    end
+    always @(posedge clk or negedge rst_n) begin
+        if (!rst_n) begin
+            wr_en <= 0;
+            rd_en <= 0;
+        end else begin
+            wr_en <= sel_a ? a_we : b_we;
+            rd_en <= sel_a ? a_re : b_re;
+        end
     end
 
     wire data_wr = wr_en && (waddr == ADDR_DATA);
@@ -171,7 +178,7 @@ module usb_regs (
         .q    (ram_q)
     );
 
-    always @(posedge clk) begin
+    always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             sie_ok  <= 0;
             host_ok <= 0;
@@ -183,6 +190,8 @@ module usb_regs (
             sie_ok  <= !kill_sie && (sie_ok || sie_rd);
             host_ok <= !kill_host && (host_ok || host_rd);
         end
+    end
+    always @(posedge clk) begin
         if (sie_rd)  sie_q  <= ram_q;
         if (host_rd) host_q <= ram_q;
     end
@@ -215,7 +224,7 @@ module usb_regs (
     assign b_rdata = rdata_r;
     assign irq_pin = |(irq & irq_en);
 
-    always @(posedge clk) begin
+    always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             ctrl      <= 0;
             addr_reg  <= 0;

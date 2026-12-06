@@ -28,7 +28,7 @@ module i2c_slave (
     endfunction
     reg [1:0] scl_s, sda_s;
     reg scl_f, sda_f, scl_p, sda_pp;
-    always @(posedge clk) begin
+    always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             scl_s <= 2'b11;
             sda_s <= 2'b11;
@@ -71,7 +71,7 @@ module i2c_slave (
     assign we = (state == ST_RX) && scl_rise && (bit_cnt == 7) && got_ptr;
     assign re = (state == ST_TXA) && scl_rise;
 
-    always @(posedge clk) begin
+    always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             state   <= ST_IDLE;
             sr      <= 0;

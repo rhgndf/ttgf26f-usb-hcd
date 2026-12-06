@@ -217,7 +217,7 @@ module usb_sie (
         /* data */  ((tx_rem > 8'd2)  ? buf_rdata :
                      (tx_rem == 8'd2) ? ~crc[7:0] : ~crc[15:8]);
 
-    always @(posedge clk) begin
+    always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             dp_s <= 2'b11;
             dm_s <= 2'b00;

@@ -26,7 +26,7 @@ module spi_slave (
 );
 
     reg [1:0] sck_s, copi_s, cs_s;
-    always @(posedge clk) begin
+    always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             sck_s <= 0;
             copi_s <= 0;
@@ -57,7 +57,7 @@ module spi_slave (
     assign we = byte_done && !rd_op;
     assign re = byte_done &&  rd_op;
 
-    always @(posedge clk) begin
+    always @(posedge clk or negedge rst_n) begin
         if (!rst_n) begin
             sr       <= 0;
             bit_cnt  <= 0;
