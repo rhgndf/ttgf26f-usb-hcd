@@ -85,10 +85,21 @@ module usb_regs (
 
     // select the active port (SPI while CS_N is low, else I2C)
     wire        sel_a = a_active;
-    wire [3:0]  waddr  = sel_a ? a_addr  : b_addr;
-    wire [7:0]  wdata  = sel_a ? a_wdata : b_wdata;
-    wire        wr_en  = sel_a ? a_we    : b_we;
-    wire        rd_en  = sel_a ? a_re    : b_re;
+    wire [3:0]  raddr  = sel_a ? a_addr  : b_addr;
+    // The SPI/I2C strobes come combinationally from their SCK/SCL edge
+    // detectors, so the access is registered here: register writes and the
+    // DATA pointer move a clock after the strobe (timing). Read data is
+    // still for the current address; the next DATA byte is taken >= 6
+    // clocks after the strobe, and its refill now ends 3-4 clocks after.
+    reg  [3:0]  waddr;
+    reg  [7:0]  wdata;
+    reg         wr_en, rd_en;
+    always @(posedge clk) begin
+        waddr <= raddr;
+        wdata <= sel_a ? a_wdata : b_wdata;
+        wr_en <= rst_n && (sel_a ? a_we : b_we);
+        rd_en <= rst_n && (sel_a ? a_re : b_re);
+    end
 
     wire data_wr = wr_en && (waddr == ADDR_DATA);
     wire data_rd = rd_en && (waddr == ADDR_DATA);
@@ -181,7 +192,7 @@ module usb_regs (
     // single read port muxed by interface: SPI when CS_N low, else I2C
     reg [7:0] rdata_r;
     always @* begin
-        case (waddr)
+        case (raddr)
             ADDR_ID:     rdata_r = 8'h5B;
             ADDR_CTRL:   rdata_r = {2'b0, ctrl};
             ADDR_STATUS: rdata_r = {3'b0, vbus, busy | cmd_pend, se0_long, dp_sync, dm_sync};
