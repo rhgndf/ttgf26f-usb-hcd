@@ -7,7 +7,8 @@ lower 128 bytes (`src/pkt_ram.v`).
 
 Copied from https://github.com/RTimothyEdwards/gf180mcu_ocd_ip_sram at
 d41c7447d34d0c298158094378c8268560941724, `cells/gf180mcu_ocd_ip_sram__sram256x8m8wm1/`
-(Apache-2.0, see `LICENSE`):
+(Apache-2.0, see `LICENSE`). Simulation uses `test/sram_model.v` instead of
+the vendor model, which is left out (see that file for why).
 
 | file | used by |
 | --- | --- |
@@ -15,7 +16,6 @@ d41c7447d34d0c298158094378c8268560941724, `cells/gf180mcu_ocd_ip_sram__sram256x8
 | `__blackbox_pp.v` | synthesis and lint |
 | `__{tt_025C_3v30,ss_125C_3v00,ff_n40C_3v60}.lib` | timing |
 | `.spice` | LVS |
-| `.v` | gate-level test (`test/Makefile`); RTL simulation uses `test/sram_model.v` |
 
 The 256-byte macro was on the first wafer.space shuttle
 (https://github.com/RTimothyEdwards/gf180mcu_ocd_sram_test, b63e370) and

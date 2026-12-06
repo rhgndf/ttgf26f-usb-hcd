@@ -13,7 +13,7 @@ ifneq ($(GATES),yes)
 # RTL simulation:
 SIM_BUILD				= sim_build/rtl
 VERILOG_SOURCES += $(addprefix $(SRC_DIR)/,$(PROJECT_SOURCES))
-# zero-delay model of the SRAM macro, packet-buffer timing check
+# SRAM macro model, packet-buffer timing check
 VERILOG_SOURCES += $(PWD)/sram_model.v $(PWD)/pkt_buf_check.v
 
 else
@@ -29,8 +29,8 @@ COMPILE_ARGS    += -DUNIT_DELAY=\#1
 VERILOG_SOURCES += $(PDK_ROOT)/gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/verilog/primitives.v
 VERILOG_SOURCES += $(PDK_ROOT)/gf180mcuD/libs.ref/gf180mcu_fd_sc_mcu7t5v0/verilog/gf180mcu_fd_sc_mcu7t5v0.v
 
-# the SRAM macro's own model
-VERILOG_SOURCES += $(PWD)/../macro/gf180mcu_ocd_ip_sram__sram256x8m8wm1/gf180mcu_ocd_ip_sram__sram256x8m8wm1.v
+# SRAM macro model (see sram_model.v for why not the vendor's)
+VERILOG_SOURCES += $(PWD)/sram_model.v
 
 # this gets copied in by the GDS action workflow
 VERILOG_SOURCES += $(PWD)/gate_level_netlist.v
