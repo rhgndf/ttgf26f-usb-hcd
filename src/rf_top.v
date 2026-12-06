@@ -1,12 +1,10 @@
-// Behavioural model of tnt's register file, for testing.
+// Register file, 32 words x 32 bits, one write port, two registered read
+// ports with write-through. This is the behavioural model of tnt's rf_top
+// register-file macro (sky130); on gf180mcu it is synthesized as flops.
 
 `default_nettype none
 
 module rf_top (
-`ifdef GL_TEST
-    inout wire VDPWR,
-    inout wire VGND,
-`endif    
     input  wire [31:0] w_data,
     input  wire  [4:0] w_addr,
     input  wire        w_ena,

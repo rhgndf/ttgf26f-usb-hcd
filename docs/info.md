@@ -1,7 +1,7 @@
 ## How it works
 
-A USB 1.1 **full-speed (12 Mb/s) host *and* device controller** in a 2x2
-Tiny Tapeout tile area. A host processor (e.g. a Linux SBC or a microcontroller)
+A USB 1.1 **full-speed (12 Mb/s) host *and* device controller** in a 4x2
+gf180mcu Tiny Tapeout tile area. A host processor (e.g. a Linux SBC or a microcontroller)
 drives it through an 8-bit register map over **SPI** or **I2C**; both slave
 interfaces are always active and see the same registers (use one at a time:
 while SPI `CS_N` is low, I2C writes are dropped and I2C reads return the
@@ -15,8 +15,9 @@ receive with clock recovery, NRZI, bit (un)stuffing, SYNC/EOP, CRC5/CRC16
 generation and checking, token/handshake generation, turnaround timeouts,
 1 ms SOF generation, address/endpoint matching and attach/reset detection.
 Software does everything else (enumeration, data toggles, NAK retries,
-scheduling). The packet buffer is built in tnt's (smunaut's) `rf_top`
-register-file macro (as used by femtorv-soc, Apache-2.0), 32 words x 32 bits
+scheduling). The packet buffer is a 32 words x 32 bits register file (the
+RTL of tnt's (smunaut's) `rf_top` sky130 register-file macro, as used by
+femtorv-soc, Apache-2.0, synthesized from standard cells on gf180mcu)
 = 128 bytes arranged as two independent 64-byte buffers. USB PHY:
 ultraembedded `core_usb_fs_phy` (LGPL-2.1,
 github.com/ultraembedded/core_usb_fs_phy @ 68a63ff937e58e90f4f534b9c6705c649d545136). Each buffer supports
