@@ -41,16 +41,16 @@ module tt_um_rhgndf_usb_hcd (
     wire [6:0] sie_len_val;
     wire usb_tx_dp, usb_tx_dm, usb_tx_oe, usb_tx_active;
 
-    // Reset: asserted asynchronously, released two clocks after rst_n rises
-    // (the blocks' flops reset asynchronously, so their reset net is timed
-    // as recovery from these flops, not through every D input). The second
-    // stage is one flop per block, kept apart in synthesis, to split the
-    // fanout.
+    // Reset: rst_n is synchronised over two flops, so the blocks' reset
+    // asserts and releases two clocks after it. Their flops reset
+    // asynchronously from the second stage, so the reset net is timed as
+    // recovery from it rather than through every D input; that stage is one
+    // flop per block, kept apart in synthesis, to split the fanout.
     reg       rst_s;
     (* keep *) reg [3:0] rst_q;  // spi, i2c, regs, sie
-    always @(posedge clk or negedge rst_n) begin
-        if (!rst_n) {rst_q, rst_s} <= 5'b0;
-        else        {rst_q, rst_s} <= {{4{rst_s}}, 1'b1};
+    always @(posedge clk) begin
+        rst_s <= rst_n;
+        rst_q <= {4{rst_s}};
     end
 
     spi_slave u_spi (

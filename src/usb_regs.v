@@ -212,7 +212,6 @@ module usb_regs (
             ADDR_RESULT: rdata_r = result;
             ADDR_TOKEN:  rdata_r = token;
             ADDR_LEN:    rdata_r = {1'b0, hlen};
-            ADDR_DATA:   rdata_r = host_q;
             ADDR_FL:     rdata_r = frame[7:0];
             ADDR_FH:     rdata_r = {5'b0, frame[10:8]};
             ADDR_BUF:    rdata_r = {4'b0, iso, auto_swap, sbuf, 1'b0};
@@ -220,8 +219,14 @@ module usb_regs (
             default:     rdata_r = 8'h00;
         endcase
     end
-    assign a_rdata = rdata_r;
-    assign b_rdata = rdata_r;
+    // Registered (timing), except DATA: host_q is already a register, and
+    // the next DATA byte must reach the SPI port within 6 clocks of the
+    // strobe. Other registers are taken >= 6 clocks after the address.
+    reg [7:0] rdata_q;
+    always @(posedge clk) rdata_q <= rdata_r;
+    wire [7:0] rdata = (raddr == ADDR_DATA) ? host_q : rdata_q;
+    assign a_rdata = rdata;
+    assign b_rdata = rdata;
     assign irq_pin = |(irq & irq_en);
 
     always @(posedge clk or negedge rst_n) begin
