@@ -105,8 +105,12 @@ module usb_sie (
     // 7.1.13.2): a sharp J edge, and >= 2 bit times between our packets.
     reg  [2:0] eop_j;
     wire drv_oe = phy_oe | (eop_j != 0);
-    // blank our receiver while we transmit or while FORCE_K is asserted
-    wire rx_blank  = drv_oe | ctrl[4];
+    // blank our receiver while we transmit or while FORCE_K is asserted.
+    // Registered, so a clock late both ways (timing): our own echo raises
+    // rxactive only after a whole SYNC, and a reply starts bit times after
+    // our EOP.
+    reg  rx_blank;
+    always @(posedge clk) rx_blank <= drv_oe | ctrl[4];
     wire rxact     = utmi_rxactive & ~rx_blank;
     wire rxv       = utmi_rxvalid & ~rx_blank;
 
