@@ -1,6 +1,6 @@
 ## How it works
 
-A USB 1.1 **full-speed (12 Mb/s) host *and* device controller** in a 4x2
+A USB 1.1 **full-speed (12 Mb/s) host *and* device controller** in a 2x2
 gf180mcu Tiny Tapeout tile area. A host processor (e.g. a Linux SBC or a microcontroller)
 drives it through an 8-bit register map over **SPI** or **I2C**; both slave
 interfaces are always active and see the same registers (use one at a time:
