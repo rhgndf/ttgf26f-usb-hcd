@@ -83,8 +83,10 @@ module usb_regs (
     // bytes {b, ptr}. Each register (sie_q, host_q) holds the byte at its
     // pointer while *_ok is set; see "packet buffer" below.
 
-    // select the active port (SPI while CS_N is low, else I2C)
-    wire        sel_a = a_active;
+    // select the active port (SPI while CS_N is low, else I2C), registered
+    // (timing): an SPI access comes >= 8 SCK bits after CS_N falls
+    reg         sel_a;
+    always @(posedge clk) sel_a <= a_active;
     wire [3:0]  raddr  = sel_a ? a_addr  : b_addr;
     // The SPI/I2C strobes come combinationally from their SCK/SCL edge
     // detectors, so the access is registered here: register writes and the
@@ -219,12 +221,17 @@ module usb_regs (
             default:     rdata_r = 8'h00;
         endcase
     end
-    // Registered (timing), except DATA: host_q is already a register, and
-    // the next DATA byte must reach the SPI port within 6 clocks of the
-    // strobe. Other registers are taken >= 6 clocks after the address.
+    // Registered (timing), address decode included: a read is taken >= 6
+    // clocks after its address. DATA comes live from host_q (already a
+    // register): the next byte must reach the SPI port within 6 clocks of
+    // the strobe.
     reg [7:0] rdata_q;
-    always @(posedge clk) rdata_q <= rdata_r;
-    wire [7:0] rdata = (raddr == ADDR_DATA) ? host_q : rdata_q;
+    reg       rdata_is_data;
+    always @(posedge clk) begin
+        rdata_q       <= rdata_r;
+        rdata_is_data <= raddr == ADDR_DATA;
+    end
+    wire [7:0] rdata = rdata_is_data ? host_q : rdata_q;
     assign a_rdata = rdata;
     assign b_rdata = rdata;
     assign irq_pin = |(irq & irq_en);
