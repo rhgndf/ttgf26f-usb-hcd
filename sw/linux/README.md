@@ -29,6 +29,29 @@ copy of the binary in the guest forwards the SPI frames over a second
 serial port to a unix socket). QEMU here has no KVM, so `relay` is the
 default and about 3.5 times faster.
 
+## Background
+
+* Linux's USB stack (**usbcore**) talks to USB hardware through a **host
+  controller driver (HCD)**. It hands the HCD **URBs** (*USB request
+  blocks*): one transfer each, such as "read 512 bytes from bulk endpoint
+  0x81". The HCD turns each URB into transactions on the bus and gives it
+  back when it is done. Every HCD also presents a **root hub**, the ports
+  the controller has; this chip has one.
+* The chip sits on an **SPI bus**, so the HCD is also an **SPI device
+  driver**: it asks the kernel's **SPI core** to run SPI messages for it. An
+  **SPI controller driver** (here `spi-uctl`) moves those messages on a
+  real or, here, simulated bus.
+* **QEMU** runs a whole Linux system as a virtual machine (the **guest**);
+  **KVM** is the Linux feature that lets it run guest code at near-native
+  speed. The guest boots from a small **initramfs**, a RAM-disk root
+  filesystem built by `mkinitramfs.sh`.
+* **Verilator** compiles the chip's Verilog into a fast C++ model, so the
+  chip can be simulated for the many millions of clock cycles a Linux test
+  run needs (see `../cosim`).
+* **Gadget Zero** is a standard USB test device (Linux's own `g_zero`
+  gadget), and **usbtest** is the host-side driver that tests a USB host
+  against it; `testusb` is its command-line front end.
+
 ## Files
 
 | File | What |

@@ -1,35 +1,183 @@
 ## How it works
 
-A USB 1.1 **full-speed (12 Mb/s) host *and* device controller** in a 2x2
-gf180mcu Tiny Tapeout tile area. A host processor (e.g. a Linux SBC or a microcontroller)
-drives it through an 8-bit register map over **SPI** or **I2C**; both slave
-interfaces are always active and see the same registers (use one at a time:
-while SPI `CS_N` is low, I2C writes are dropped and I2C reads return the
-register SPI is addressing). The register map is
-designed for the Linux `regmap` API (8-bit registers, 8-bit values,
-auto-incrementing bursts, one non-incrementing FIFO port), so a Linux HCD /
-UDC driver is a thin layer on top of it.
+This project is a **USB 1.1 full-speed controller**: a chip that lets a small
+computer use USB without having a USB port of its own. It can be either end of
+a USB cable:
 
-The chip does everything that is timing-critical in hardware: 4x oversampled
-receive with clock recovery, NRZI, bit (un)stuffing, SYNC/EOP, CRC5/CRC16
-generation and checking, token/handshake generation, turnaround timeouts,
-1 ms SOF generation, address/endpoint matching and attach/reset detection.
-Software does everything else (enumeration, data toggles, NAK retries,
-scheduling). The packet buffer is 128 bytes of a 256 x 8 single-port SRAM
-macro (Open Circuit Design's 3.3 V `gf180mcu_ocd_ip_sram__sram256x8m8wm1`,
-Apache-2.0), arranged as two independent 64-byte buffers. USB PHY:
-ultraembedded `core_usb_fs_phy` (LGPL-2.1,
-github.com/ultraembedded/core_usb_fs_phy @ 68a63ff937e58e90f4f534b9c6705c649d545136). Each buffer supports
-`wMaxPacketSize` <= 64; larger packets overflow. The USB side works on buffer
-`BUF.SBUF` while software reads/writes buffer `HBUF` over SPI/I2C, so one
-packet can be moved while the next is on the wire.
+* as a **USB host** (the role a PC plays) it talks to USB devices such as
+  keyboards, flash drives or another microcontroller;
+* as a **USB device** it makes the computer look like a USB gadget to a PC.
 
-The clock must be **48 MHz** (4 samples per USB bit, 0.25 % accuracy).
+The computer that controls it, for example a microcontroller or a Linux
+single-board computer, reads and writes 15 8-bit **registers** in the chip
+over **SPI** or **I2C**, two common serial buses for connecting chips on a
+board. The chip does everything that has to happen at USB speed; software
+does the rest. The project's GitHub repository also has a Linux driver for
+host mode (`sw/linux`) and notes on how the chip was designed, verified and
+laid out (`docs/design.md`).
+
+The design fills 2x2 Tiny Tapeout tiles on the GlobalFoundries **gf180mcu**
+180 nm process, and needs a **48 MHz** clock.
+
+### USB in a nutshell
+
+A short primer, so the rest of this page makes sense. The terms in bold are
+the ones used in the USB 2.0 specification (chapters 7 and 8) and in "USB in
+a NutShell" (beyondlogic.org), both good places to read further.
+
+**Host and device.** USB is host-centred: the host starts every exchange
+and a device only ever answers. To get data from a device the host keeps
+asking it (it **polls** it).
+
+**The wires.** Data travels on two wires, **D+** and **D-**, driven in
+opposite directions (a **differential pair**). A receiver reads the pair as
+one of three **line states**: **J** and **K**, the two differential states
+(at full speed J is D+ high, D- low), and **SE0** (*single-ended zero*,
+both wires low). An idle bus rests in J.
+
+**Attach detection.** A full-speed device announces itself with a 1.5 kΩ
+**pull-up resistor** from D+ to 3.3 V. The host has a 15 kΩ **pull-down**
+on each wire, so with nothing plugged in both wires read low (SE0); when a
+device is attached its pull-up wins and D+ reads high (J). A low-speed
+device pulls up D- instead.
+
+**Bits on the wire.** Full speed runs at 12 Mb/s. Bits are sent with **NRZI**
+(*non-return-to-zero inverted*) encoding: a 0 is sent as a change between J
+and K, a 1 as no change. There is no clock wire, so the receiver recovers
+the sender's bit timing from those changes (**clock recovery**). To make
+sure changes keep coming, the sender inserts a 0 after six 1s in a row
+(**bit stuffing**), and the receiver takes it out again (*unstuffing*).
+
+**Packets.** Every packet starts with a **SYNC** pattern that the receiver
+locks onto, then a **PID** (*packet identifier*: 4 bits of packet type plus
+an inverted copy as a check), then the contents and a **CRC** (*cyclic
+redundancy check*, a checksum: 5 bits on tokens, 16 bits on data). It ends
+with an **EOP** (*end of packet*: SE0 for two bit times, then J). There are
+three kinds of packet:
+
+* **token** packets, sent by the host, say what happens next: **SETUP**,
+  **OUT** (host to device), **IN** (device to host) or **SOF** (see frames
+  below). They carry a 7-bit device **address** and a 4-bit **endpoint**
+  number. An endpoint is one data channel inside a device; endpoint 0 (EP0),
+  the **control endpoint**, exists on every device;
+* **data** packets, **DATA0** and **DATA1**, carry the payload (up to 64
+  bytes in this chip);
+* **handshake** packets answer: **ACK** (received correctly), **NAK** (not
+  ready, try again later) or **STALL** (error or unsupported request).
+
+**Transactions.** One exchange is a **transaction**: a token, usually a data
+packet, then a handshake. In an IN transaction, for example, the host sends
+an IN token, the device answers with a data packet (or NAK), and the host
+answers that with ACK. A reply must start within a few bit times
+(**turnaround**); a host that hears nothing for 16-18 bit times gives up and
+the transaction **times out**.
+
+**Data toggles.** Successive data packets on an endpoint alternate between
+DATA0 and DATA1 (the **data toggle**). If an ACK is lost, the sender sends
+the same packet again with the same toggle, and the receiver can tell it is
+a repeat and drop it.
+
+**Frames.** The host divides time into 1 ms **frames** and starts each one
+with an **SOF** (*start of frame*) token carrying an 11-bit frame number.
+SOFs also keep devices awake: a device that sees no traffic for 3 ms goes
+into **suspend**.
+
+**Transfers.** Software works in **transfers** made of one or more
+transactions. **Control** transfers (on EP0) configure the device: a SETUP
+stage, an optional data stage and a status stage. **Bulk** transfers move
+large amounts of data whenever the bus is free, **interrupt** transfers
+poll small amounts at a fixed interval, and **isochronous** transfers stream
+time-critical data (audio, for example) without handshakes or retries. When
+a device is plugged in, the host **enumerates** it: it reads the device's
+**descriptors** (data structures that describe it) and gives it an address.
+
+### What the hardware does, and what software does
+
+The chip does the work that has to happen within microseconds, in hardware:
+
+* receive: sample the line 4 times per bit, recover the bit timing, decode
+  NRZI, remove stuffed bits, find SYNC and EOP, check the PID and CRC;
+* transmit: the reverse, plus generating CRC5/CRC16;
+* generate tokens and handshakes, and time out a missing reply;
+* send an SOF every 1 ms (host);
+* match the address and endpoint of incoming tokens (device);
+* detect attach, detach and bus reset.
+
+Software on the controlling processor does everything else, on a millisecond
+scale: enumeration, keeping track of data toggles, retrying NAKed
+transactions, deciding which transaction runs next and splitting transfers
+into packets. Each command to the chip runs **one transaction**. This is a
+similar split to the MAX3421E, a commercial SPI USB controller, and the
+register map is designed for the Linux `regmap` API (8-bit registers and
+values, auto-incrementing bursts, one non-incrementing FIFO port), so a Linux
+host (HCD) or device (UDC) driver is a thin layer on top.
+
+### Inside the chip
+
+```
+           +------------------------ tt_um_rhgndf_usb_hcd -------------------------+
+           |                                                                       |
+SPI ------>| spi_slave --+                                                         |
+           |             +--> usb_regs  <------>  usb_sie  <------>  usb_fs_phy   |<--> D+
+I2C <----->| i2c_slave --+    registers,          packets, CRC,      bits: NRZI,  |<--> D-
+           |                  packet buffer       transactions,      stuffing,    |
+INT <------|                  (SRAM macro)        SOF timer          sampling     |
+           +-----------------------------------------------------------------------+
+```
+
+* **`spi_slave`, `i2c_slave`** turn SPI and I2C bus traffic into register
+  reads and writes (an address, data and a read or write strobe). Both are
+  always active and see the same registers. Use one at a time: while SPI
+  `CS_N` is low, I2C writes are dropped and I2C reads return the register
+  SPI is addressing.
+* **`usb_regs`** is the **register file**: the 15 registers, the interrupt
+  logic and two 64-byte **packet buffers**. The buffers live in an **SRAM
+  macro**, a ready-made memory block placed on the chip as one piece. It is
+  much denser than the same memory built from flip-flops. It is Open Circuit
+  Design's 3.3 V `gf180mcu_ocd_ip_sram__sram256x8m8wm1` (256 x 8 bits,
+  Apache-2.0), of which 128 bytes are used. The SRAM is **single-port**: one
+  read or one write per clock cycle. So `usb_regs` takes turns
+  (**arbitrates**) between the USB side and the SPI/I2C side, and reads each
+  side's next byte ahead of time.
+* **`usb_sie`**, the **SIE** (*serial interface engine*), works in bytes. It
+  builds and parses packets and computes CRCs one bit per clock. Its
+  **finite state machine** (FSM) runs transactions. It also holds the SOF
+  timer, the response timeout and the line-state monitor.
+* **`usb_fs_phy`**, the **PHY** (*physical layer*), works in bits: NRZI,
+  bit stuffing, SYNC and EOP, and the 4x oversampling receiver with clock
+  recovery. It talks to the SIE over **UTMI** (*USB 2.0 Transceiver
+  Macrocell Interface*), a standard byte-wide SIE-to-PHY interface. It is
+  ultraembedded's open-source `core_usb_fs_phy` (LGPL-2.1,
+  github.com/ultraembedded/core_usb_fs_phy at
+  68a63ff937e58e90f4f534b9c6705c649d545136).
+
+### Clock and reset
+
+The clock must be **48 MHz**, 4 times the 12 Mb/s bit rate, so the receiver
+can take 4 samples per bit and re-centre itself on every line transition.
+The clock needs 0.25 % accuracy, the tolerance USB allows full-speed
+transmitters.
+
+None of the inputs are timed to that clock: SPI, I2C and the USB lines can
+change at any moment (they are **asynchronous inputs**). A flip-flop that
+samples a signal just as it changes can briefly hold an in-between value
+(**metastability**). So each input first passes through a **synchroniser**,
+two flip-flops in a row, before any logic uses it. SPI `SCK` and I2C `SCL`
+are sampled like this too, not used as clocks. That is why `SCK` may be at
+most 1/12 of the clock, 4 MHz.
+
+`rst_n` is the active-low reset (Tiny Tapeout's standard reset pin). Hold it
+low for a few clock cycles while the clock runs. It is synchronised
+internally, so the chip enters and leaves reset two clock cycles after
+`rst_n` changes. Every register resets to 0 unless noted.
 
 ### USB pins and roles
 
-D+ and D- are driven directly by two bidirectional pins. Two more pins make
-the role fully software controlled, so one board works as host or device:
+D+ and D- connect straight to two bidirectional pins (`uio[0]`, `uio[1]`).
+Three more pins switch the pull-up and pull-down resistors, so software
+chooses the role and one board works as host or device. A pin that is
+**Hi-Z** (*high impedance*) is not driven at all, as if it were
+disconnected:
 
 | Pin | Host mode (`CTRL.HOST=1`) | Device mode (`CTRL.HOST=0`) |
 |-----|---------------------------|------------------------------|
@@ -37,17 +185,21 @@ the role fully software controlled, so one board works as host or device:
 | `uio[3]` PULLDOWN_DP | drives 0: enables the D+ 15 kΩ host pull-down | Hi-Z |
 | `uio[6]` PULLDOWN_DM | drives 0: enables the D- 15 kΩ host pull-down | Hi-Z |
 
-Attach / detach and speed are sensed digitally from the line state
-(`STATUS.DP`, `STATUS.DM`) and the SE0 timer (`STATUS.SE0_LONG`, set when SE0
-has lasted >= 2.67 µs): in host mode, `SE0_LONG=0` means a device is attached,
-and the idle state tells its speed (`DP=1` full speed, `DM=1` low speed — low
-speed is detected but not supported). In device mode `SE0_LONG=1` means the
-host is driving a bus reset. Every change of `SE0_LONG` raises `IRQ.LINE`.
+Attach, detach and speed are read from the line state (`STATUS.DP`,
+`STATUS.DM`) and an SE0 timer (`STATUS.SE0_LONG`, set once SE0 has lasted
+at least 2.67 µs). In host mode `SE0_LONG=0` means a device is attached, and
+the idle state tells its speed: `DP=1` full speed, `DM=1` low speed. Low
+speed is detected but not supported. In device mode `SE0_LONG=1` means the
+host is driving a **bus reset** (a long SE0). Every change of `SE0_LONG`
+raises `IRQ.LINE`.
 
 ### Register map
 
-Only the low 4 address bits are decoded (0x10-0x7F alias 0x00-0x0F).
-Unlisted registers read 0. Reset value of every register is 0 unless noted.
+Only the low 4 address bits are decoded, so addresses 0x10-0x7F repeat
+(**alias**) 0x00-0x0F. Unlisted registers read 0. Every register resets to
+0 unless noted. Access: **R** read-only, **RW** read/write, **R/W1C** read,
+and write 1 to a bit to clear it (*write-one-to-clear*; writing 0 leaves it
+alone). `[n]` is bit n, `[m:n]` bits m down to n.
 
 | Addr | Name | Access | Bits |
 |------|------|--------|------|
@@ -72,10 +224,13 @@ USB transfers send `LEN(SBUF)` bytes from buffer `SBUF`, and received data
 lands in buffer `SBUF` (with `LEN(SBUF)` set to the byte count). `LEN` and
 `DATA` access buffer `HBUF`; the host pointer resets to 0 on writes to `LEN`
 or `HBUF`, and when a received packet's length is written to the buffer
-`HBUF` selects. With `AUTO_SWAP=1` hardware toggles `SBUF` after every
-completed operation that moved data (`RESULT.ERR=0` and `RESULT.PID` not
-NAK/STALL), for ping-pong operation. With one buffer just leave
-`SBUF=HBUF=0`.
+`HBUF` selects. So the USB side can work on one buffer while software reads
+or writes the other, and one packet can be moved over SPI/I2C while the next
+is on the wire (**double buffering**, or *ping-pong* buffers). With
+`AUTO_SWAP=1` hardware toggles `SBUF` after every completed operation that
+moved data (`RESULT.ERR=0` and `RESULT.PID` not NAK/STALL). With one buffer
+just leave `SBUF=HBUF=0`. A buffer holds packets up to 64 bytes (a
+`wMaxPacketSize` of at most 64); longer packets overflow.
 
 **Isochronous mode** (`BUF.ISO=1`): host: every transaction is isochronous —
 an OUT completes once its data packet is sent (`RESULT=0x00`, no handshake
@@ -84,23 +239,27 @@ endpoint `CMD.EP` only — received OUT data completes the operation without a
 handshake and IN data completes it as soon as it is sent. An IN to that
 endpoint while it is not armed for TX gets no reply at all (no NAK).
 
-`IRQ` bits are set by hardware and cleared by writing 1 (a set event in the
-same cycle wins). `DONE`: operation completed, `RESULT` valid. `SOF`: host:
-SOF sent; device: SOF received (`FRAME` updated). `LINE`: `SE0_LONG` changed,
-or the idle line settled (~2.7 µs) in a different J/K state than last
-reported (attach, resume K, low-speed idle).
-`NAK`: device only, a token addressed to us was NAKed or ignored (`TOKEN`
-says which; useful to learn what the host is asking for).
+**Interrupts.** `IRQ` bits are set by hardware and cleared by writing 1 (a
+new event in the same clock cycle wins). The INT pin `uo[0]` is high while
+any bit set in `IRQ` is also enabled in `IRQ_EN` (a **level-sensitive**
+interrupt: it stays high until software clears the cause).
+
+* `DONE`: an operation completed and `RESULT` is valid.
+* `SOF`: host: SOF sent; device: SOF received (`FRAME` updated).
+* `LINE`: `SE0_LONG` changed, or the idle line settled (~2.7 µs) in a
+  different J/K state than last reported (attach, resume K, low-speed idle).
+* `NAK`: device only, a token addressed to us was NAKed or ignored (`TOKEN`
+  says which; useful to learn what the host is asking for).
 
 PIDs: OUT=0x1, IN=0x9, SOF=0x5, SETUP=0xD, DATA0=0x3, DATA1=0xB, ACK=0x2,
 NAK=0xA, STALL=0xE.
 
 `RESULT.ERR` (host mode): 0 `OK`, 1 `TIMEOUT` (no response started within
-~17 bit times of our EOP), 2 `BAD` (CRC, bit-stuff, PID-check or line error; `PID`=0),
-3 `OVERFLOW` (data packet longer than 64 bytes), 4 `UNEXPECTED` (valid packet
-of the wrong type, e.g. DATA in reply to SETUP/OUT, ACK in reply to IN, or a
-token; `PID` = the received PID). On every error the reply is not ACKed and
-the buffer of a SETUP/OUT is left intact for a retry.
+~17 bit times of our EOP), 2 `BAD` (CRC, bit-stuff, PID-check or line error;
+`PID`=0), 3 `OVERFLOW` (data packet longer than 64 bytes), 4 `UNEXPECTED`
+(valid packet of the wrong type, e.g. DATA in reply to SETUP/OUT, ACK in
+reply to IN, or a token; `PID` = the received PID). On every error the reply
+is not ACKed and the buffer of a SETUP/OUT is left intact for a retry.
 
 #### Host mode (`CTRL.HOST=1`)
 
@@ -129,8 +288,10 @@ ends, then `IRQ.DONE` is raised. Writes to `CMD` while busy are ignored.
 
 #### Device mode (`CTRL.HOST=0`)
 
-The device answers tokens for address `ADDR` according to the *armed*
-operation in `CMD.OP` (`EP` is the endpoint it applies to):
+In device mode software **arms** an operation in advance: it writes `CMD`
+to say what the device should do with the next matching token (`EP` is the
+endpoint it applies to). The device then answers tokens for address `ADDR`
+on its own:
 
 | `OP` | SETUP (any EP) | OUT to `EP` (any EP if `ANY`) | IN to `EP` | other OUT / IN |
 |------|----------------|-------------------------------|------------|----------------|
@@ -147,11 +308,11 @@ stays frozen until `IRQ.DONE` is cleared, so read it (e.g. for the endpoint
 of an `ANY` receive) before clearing `DONE`. Corrupted packets are ignored
 (no handshake, the host retries). An OUT data packet longer than 64 bytes is
 still ACKed: only its first 64 bytes are stored and `LEN` reports the full
-count (up to 124). Data toggles are
-software's job: if `RX_DATA1` is not the expected toggle the packet is a
-retransmission whose ACK was lost — just re-arm. If the host does not ACK
-our IN data the operation stays armed and the same data is resent on the
-next IN. Isochronous endpoints: see `BUF.ISO` above.
+count (up to 124). Data toggles are software's job: if `RX_DATA1` is not the
+expected toggle the packet is a retransmission whose ACK was lost — just
+re-arm. If the host does not ACK our IN data the operation stays armed and
+the same data is resent on the next IN. Isochronous endpoints: see `BUF.ISO`
+above.
 
 Typical EP0 control flow: arm `RX`; on SETUP, decode it; for an IN data
 stage arm `TX` EP0 with 8-byte chunks (DATA1, DATA0, ...); status stage:
@@ -162,40 +323,58 @@ request: arm `STALL` EP0. On `IRQ.LINE` with `SE0_LONG=1` (bus reset) set
 
 ### Host interfaces
 
-**SPI** (mode 0, MSB first, SCK <= 4 MHz): pull `CS_N` low, send
+**SPI** (*Serial Peripheral Interface*), **mode 0** (clock idles low, data
+is sampled on the rising edge of `SCK`), most significant bit first,
+`SCK` up to 4 MHz. Pull `CS_N` (chip select, active low) low, send
 `{RW, A[6:0]}` (RW=1 read), then data bytes. The address auto-increments
-after each data byte, except at `DATA` (0xA) which stays put so a burst
-streams the buffer. Linux: `regmap` with `read_flag_mask = 0x80`.
-`CIPO` is only driven while `CS_N` is low.
+after each data byte, except at `DATA` (0xA), which stays put so a burst
+streams the packet buffer. `COPI` and `CIPO` are the controller-out and
+peripheral-out data lines (also known as MOSI and MISO); `CIPO` is only
+driven while `CS_N` is low. Linux: `regmap` with `read_flag_mask = 0x80`.
 
-**I2C** (up to 1 MHz, 7-bit address `0b10110 A1 A0` = 0x58-0x5B selected by
-`ui[5:4]`): standard register-pointer protocol — write `[reg] [data...]`, or
-write `[reg]` then repeated-START read. Same auto-increment rules as SPI. No
-clock stretching. Each (repeated) START that begins a write takes a new
-register pointer. The master must hold SDA for >= 50 ns after SCL falls (no
-internal SDA hold delay).
+**I2C** (*Inter-Integrated Circuit*), up to 1 MHz, 7-bit address
+`0b10110 A1 A0` = 0x58-0x5B, with A1 and A0 set by `ui[5:4]`. It uses the
+usual register-pointer protocol: write `[reg] [data...]`, or write `[reg]`
+then send a **repeated START** and read. Same auto-increment rules as SPI.
+Each START (or repeated START) that begins a write takes a new register
+pointer. SDA is **open-drain**: the chip only ever pulls it low, and an
+external pull-up resistor pulls it high. No **clock stretching** (the chip
+never holds SCL low to make the master wait). The master must hold SDA for
+at least 50 ns after SCL falls (the chip has no internal SDA hold delay).
 
 ## How to test
 
 Clock 48 MHz. Connect D+/D- of a USB connector to `uio[0]`/`uio[1]` through
 22-33 Ω series resistors, 1.5 kΩ from `uio[2]` to D+, 15 kΩ from D+ to
-`uio[3]` and 15 kΩ from D- to `uio[6]`.
+`uio[3]` and 15 kΩ from D- to `uio[6]` (see External hardware for what
+each one does).
 
-Device-mode smoke test (over SPI or I2C): write `CTRL=0x02` (device, connect),
-`IRQ_EN=0x07`, `CMD=0x10` (arm RX). Plug into a PC: you will see `IRQ.LINE`
-(bus reset), then `IRQ.DONE` with `RESULT.PID=0xD` and an 8-byte SETUP
-packet in the buffer (read `LEN` then 8x `DATA`).
+Device-mode smoke test (over SPI or I2C): write `CTRL=0x02` (device,
+connect), `IRQ_EN=0x07`, `CMD=0x10` (arm RX). Plug into a PC: you will see
+`IRQ.LINE` (the PC's bus reset), then `IRQ.DONE` with `RESULT.PID=0xD`
+(SETUP) and an 8-byte SETUP packet in the buffer (read `LEN`, then 8x
+`DATA`). That packet is the PC's first enumeration request.
 
-Host-mode smoke test: write `CTRL=0x21` (host, VBUS on), plug in a full-speed
-device, wait for `IRQ.LINE` with `STATUS.SE0_LONG=0, DP=1`, set `CTRL=0x29`
-(bus reset) for 20 ms, then `CTRL=0x25` (SOF on), write the 8-byte
-GET_DESCRIPTOR(device, 8) request to the buffer (`LEN=8`, 8x `DATA`), `ADDR=0`,
-`CMD=0x00` (SETUP EP0) and expect `RESULT.PID=ACK`; then `CMD=0x60` (IN
-DATA1) until `RESULT.PID=DATA1` and read the descriptor from the buffer.
+Host-mode smoke test: write `CTRL=0x21` (host, VBUS on), plug in a
+full-speed device, wait for `IRQ.LINE` with `STATUS.SE0_LONG=0, DP=1`
+(attached, full speed), set `CTRL=0x29` (bus reset) for 20 ms, then
+`CTRL=0x25` (SOF on). Write the 8-byte GET_DESCRIPTOR(device, 8) request to
+the buffer (`LEN=8`, 8x `DATA`), `ADDR=0`, `CMD=0x00` (SETUP EP0) and expect
+`RESULT.PID=ACK`; then `CMD=0x60` (IN with DATA1) until `RESULT.PID=DATA1`,
+and read the first 8 bytes of the device descriptor from the buffer.
 
 ## External hardware
 
-USB connector, 2x 22-33 Ω series resistors, 1x 1.5 kΩ, 2x 15 kΩ. For host
-mode a 5 V VBUS switch controlled by `uo[1]` (VBUS_EN). For device mode,
-optionally VBUS through a divider to `ui[6]`. A SPI or I2C master (I2C needs
-pull-ups on SCL/SDA).
+* A USB connector.
+* 2x 22-33 Ω **series resistors**, one in D+ and one in D-, close to the
+  chip. They match the pins' drive to the cable's impedance (90 Ω
+  differential) and soften the edges.
+* 1x 1.5 kΩ from `uio[2]` to D+: the device-mode pull-up that tells a
+  host a full-speed device is attached.
+* 2x 15 kΩ, from D+ to `uio[3]` and from D- to `uio[6]`: the host-mode
+  pull-downs, switched in by driving those pins low.
+* Host mode: a 5 V VBUS switch (a load switch that powers the attached
+  device) controlled by `uo[1]` (VBUS_EN).
+* Device mode, optional: VBUS through a resistor divider to `ui[6]`, to
+  sense that a host is present.
+* An SPI or I2C master (I2C needs pull-up resistors on SCL and SDA).

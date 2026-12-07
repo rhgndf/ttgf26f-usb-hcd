@@ -18,6 +18,17 @@ SPI while chip **D** runs a Gadget-Zero-compatible device firmware.
                             │     └──────────────────────────────────────────────┘
 ```
 
+**Background.** *Co-simulation* means running hardware and software
+models together, here the chip's Verilog with a real Linux driver or C++
+firmware. **Verilator** compiles the Verilog into a C++ model that is
+**cycle-accurate**: every flip-flop has exactly the value it would have on
+each clock edge, but there are no gate delays. That is enough to check what
+the chip does, and it is fast: millions of clock cycles per second. The
+firmware and the self-test host are written as ordinary blocking code and
+run as **coroutines** (functions that can pause and resume) alongside the
+model. Each of them is an **actor** that pauses while its SPI transaction
+runs on the simulated pins.
+
 * **cosim_top.v**: both instances share the 48 MHz `clk`/`rst_n`. D+/D- are
   resolved as `H drives ? H : D drives ? D : D's PULLUP ? 1 : 0` (D- pulls down
   to 0). Each instance sees the resolved bus on `uio_in[1:0]`, SDA=1, SCL=1,
