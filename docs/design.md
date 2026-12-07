@@ -78,23 +78,25 @@ From the final layout (`runs/wokwi/final/metrics.json`):
 | Flip-flops | 474 |
 | Logic gates | about 1,850 (plus 309 buffers added by timing repair) |
 | Clock tree | 60 clock buffers and inverters |
-| Standard-cell area | 83,500 µm²; 68 % of the core used, counting the macro |
+| Standard-cell area | 83,500 µm², including about 5,000 µm² of tap and endcap cells; 68 % of the core used, counting the macro |
 | Clock | 48 MHz (20.833 ns period) |
 
-The rest of the area is **filler cells**, **tap cells** (which tie the
-transistors' wells and substrate to the supplies) and **endcaps** (at the
-ends of each row).
+The **tap cells** (which tie the transistors' wells and substrate to the
+supplies) and **endcaps** (at the ends of each row) are counted above. The
+rest of the core is mostly **filler cells**, which keep the cell rows
+continuous, plus the empty **halo** kept clear around the macro.
 
 ## 3. Architecture
 
 ```
            +------------------------ tt_um_rhgndf_usb_hcd -------------------------+
            |                                                                       |
-SPI ------>| spi_slave --+                                                         |
+SPI <----->| spi_slave --+                                                         |
            |             +--> usb_regs  <------>  usb_sie  <------>  usb_fs_phy   |<--> D+
 I2C <----->| i2c_slave --+    registers,          packets, CRC,      bits: NRZI,  |<--> D-
            |                  packet buffer       transactions,      stuffing,    |
-INT <------|                  (SRAM macro)        SOF timer          sampling     |
+           |                  (SRAM macro),       SOF timer          sampling     |
+INT <------|----------------- interrupts                                          |
            +-----------------------------------------------------------------------+
 ```
 
@@ -120,10 +122,10 @@ packet buffer through `usb_regs`. At the end of the packet the SIE checks
 the PID, length and CRC. It then decides what the packet means (its
 **transaction state machine**) and may queue a handshake to send back.
 
-**Sending a packet.** Writing `CMD` (host) or a token arriving (device)
-makes the state machine queue a packet (`tx_job`). The TX side hands the
-PHY the PID byte, then data bytes read ahead from the packet buffer, then
-the CRC. The PHY adds SYNC, bit stuffing, NRZI and EOP. The D+/D- outputs
+**Sending a packet.** Writing `CMD` (host mode) or a token arriving
+(device mode) makes the state machine queue a packet (`tx_job`). The TX
+side hands the PHY the PID byte, then data bytes read ahead from the
+packet buffer, then the CRC. The PHY adds SYNC, bit stuffing, NRZI and EOP. The D+/D- outputs
 and their output enable leave the chip straight from flip-flops
 (**registered outputs**).
 
@@ -143,8 +145,9 @@ misbehave, and different gates may even read it differently.
 The standard cure is a **two-flop synchroniser**: two flip-flops in a row,
 with nothing between them. The first may go metastable, but it almost
 always settles within a clock cycle, before the second samples it. The
-chance that it does not, expressed as a **mean time between failures
-(MTBF)**, is astronomically small. The cost is two clocks of delay.
+chance that it does not is tiny. It is usually expressed as a **mean time
+between failures (MTBF)**, which here is far longer than the chip's
+lifetime. The cost is two clocks of delay.
 
 In this design:
 
@@ -152,10 +155,16 @@ In this design:
   (`spi_slave.v`). `SCK` is not used as a clock: the 48 MHz clock samples it
   and **edge detection** (comparing this sample with the last) finds its
   rising and falling edges. Each SCK half-period must last at least six
-  clock cycles so no edge is missed, hence SCK <= 48 MHz / 12 = 4 MHz.
+  clock cycles. Detecting the edges alone would need fewer; the six come
+  from the read path. The synchroniser and edge detector see each edge 2-3
+  clocks late, and between a rising edge and the next falling edge the
+  chip must fetch the next byte to send (for `DATA`, refill it from the
+  SRAM). Hence SCK <= 48 MHz / 12 = 4 MHz.
 * **I2C** `SCL` and `SDA` are synchronised the same way and then pass a
-  3-sample **majority filter**, which removes short glitches (the I2C
-  standard asks receivers to ignore spikes).
+  **majority filter** (of the last two samples and the filter's own
+  previous output), which ignores a glitch of one clock cycle, about
+  21 ns. The I2C standard asks Fast-mode receivers to suppress spikes up to
+  50 ns (**spike suppression**, t<sub>SP</sub>), so keep the bus clean.
 * **USB** D+ and D- are synchronised inside the PHY, which then
   **oversamples** them: 4 samples per bit at 12 Mb/s. The SIE's line-state
   monitor (`STATUS.DP/DM`, `SE0_LONG`) has its own two-flop synchroniser.
@@ -165,7 +174,9 @@ In this design:
 Tiny Tapeout's `rst_n` pin is also asynchronous, so it is synchronised too
 (`project.v`): one flop `rst_s` samples it, then a second stage `rst_q`
 drives each block's reset. The blocks therefore enter and leave reset two
-clocks after `rst_n` changes.
+clocks after `rst_n` changes. The textbook **reset synchroniser** asserts
+reset at once and synchronises only its release; this one synchronises
+both, so reset takes effect only while the clock runs.
 
 Inside the blocks the flip-flops use **asynchronous reset** pins: the
 standard cell `dffrnq` is a D flip-flop with an active-low reset input, RN.
@@ -216,14 +227,15 @@ stripes that run over it.
 **One access per clock.** The SRAM is **single-port** and **synchronous**:
 on each clock edge it does one read or one write, and read data appears
 after the edge. Both the USB side (the SIE) and the SPI/I2C side need the
-buffer, so `usb_regs.v` **arbitrates**: an SIE write first, then a host
-write, otherwise a read. The SIE takes a byte every 32 clocks and the SPI
-port every 96 clocks at most, so each side's next byte is read ahead of
-time into a register (`sie_q`, `host_q`, a **prefetch**). If a pointer
-moves or the other side writes that byte in the meantime, the prefetched
-byte is thrown away and read again. The simulation-only checker
-`test/pkt_buf_check.v` stops a simulation if either side ever takes a byte
-before its prefetch has finished.
+buffer, so `usb_regs.v` **arbitrates**: an SIE write first, then an
+SPI/I2C write, otherwise a read. The SIE takes at most one byte every 32
+clocks and the SPI port at most one every 96 (8 SCK bits of 12 clocks), so
+each side's next byte is read ahead of time into a register (`sie_q`,
+`host_q`, a **prefetch**). If a pointer moves or the other side writes that
+byte in the meantime, the prefetched byte is thrown away and read again.
+The simulation-only checker `test/pkt_buf_check.v` stops the simulation if
+the SIE or the SPI port ever takes a byte before its refill has finished
+(in RTL simulation and the co-simulation).
 
 ## 7. Timing: making 48 MHz work
 
@@ -259,9 +271,10 @@ anything: it adds up the cell and wire delays along each path.
 * **Inputs and outputs**: Tiny Tapeout assumes the outside world uses 20 %
   of the clock period on each side of a pin (**input delay** and **output
   delay**, 4.17 ns here).
-* **Slew and capacitance limits**: each signal's rise or fall time
-  (**slew**, or **transition time**) and the load on each output must stay
-  within limits; Tiny Tapeout's constraint is a 3 ns maximum transition.
+* **Slew, capacitance and fanout limits**: each signal's rise or fall time
+  (**slew**, or **transition time**), the load on each output and the
+  number of inputs it drives must stay within limits; the PDK's default
+  limits in LibreLane are a 3 ns maximum transition and a fanout of 10.
 
 ### Corners
 
@@ -283,10 +296,13 @@ delay by 5 % (**on-chip variation**, OCV), because transistors in different
 places on one die differ.
 
 These 7-track cells are slow at the slow corner. A flip-flop's clock-to-Q
-is about 3.7 ns there, a typical gate 1.5-2.5 ns, the setup time about
-1.3 ns, and the clock tree itself takes about 4 ns. Out of 20.8 ns that
-leaves room for only about seven or eight gates between two flip-flops. At
-the typical corner everything is roughly twice as fast.
+is about 3.7 ns there, a typical gate 1.5-2.5 ns and the setup time about
+1.3 ns. The clock tree delays the clock by about 4 ns (its **insertion
+delay**), but it delays the launching and the capturing flip-flop alike, so
+only the difference between them (the skew) and the 5 % derate on it cost
+time; the full 4 ns only counts on paths to and from pins. Out of 20.8 ns
+that leaves room for only about seven or eight gates between two
+flip-flops. At the typical corner everything is roughly twice as fast.
 
 ### What was done
 
@@ -296,12 +312,11 @@ changes below are general techniques; each row names where it is used.
 
 | Technique | What it means | Where in this design |
 |-----------|---------------|----------------------|
-| **Pipelining** (adding a register stage) | Cut a long path in two with a flip-flop. Costs a clock of **latency**, so check the protocol allows it. | Host register access and read data (`usb_regs.v`): SPI/I2C give at least 6 clocks. Receiver blanking, the USB line outputs, the SPI/I2C port select. |
+| **Pipelining** (adding a register stage) | Cut a long path in two with a flip-flop. Costs a clock of **latency**, so check the protocol allows it. A control decision can be pipelined too: decide this clock, act on the next. | SPI/I2C register access and read data (`usb_regs.v`): SPI/I2C give at least 6 clocks. Receiver blanking, the USB line outputs, the SPI/I2C port select. `tx_job` queues a packet and the TX side loads it a clock later. |
 | **Precomputation** | Compute a result a clock early, when its inputs are already stable, and store it in a flip-flop. | Packet checks (CRC, address, endpoint): their inputs settle while the CRC finishes, a clock or more before they are read (`usb_sie.v`). The SOF guard-window compare. |
-| **Deferring** | Decide this clock, act on the next. | `tx_job` queues a packet; the TX side loads it a clock later. |
-| **Register duplication** | Copies of a heavily used register, each driving fewer loads. | Host mode inside the SIE; one reset flop per block. |
+| **Register duplication** | Copies of a heavily used register, each driving fewer loads. | The `CTRL.HOST` and `SOF_EN` bits (a copy inside the SIE); one reset flop per block. |
 | **Asynchronous reset** | Takes the reset tree out of the data paths (section 5). | All blocks. |
-| **Constant-cost logic** | Rewrite logic so the slow parts (adders, wide compares) are not in the critical path. | Packet-buffer "kill" logic in `usb_regs.v`, checked equivalent to the original with Yosys' formal **equivalence checking**. |
+| **Logic restructuring** | Rewrite logic so the slow parts (adders, wide compares) are not on the critical path. | Packet-buffer "kill" logic in `usb_regs.v`, checked equivalent to the original with Yosys' formal **equivalence checking**. |
 
 Flow settings in `src/config.json`:
 
@@ -321,9 +336,12 @@ Tried and dropped: forbidding the resizer's slow **delay cells** (`dly*`),
 which it had also used as ordinary buffers in the reset tree, but which it
 needs on the input pins to meet hold; other placement densities and
 timing-driven placement; other synthesis strategies; larger slew-repair
-margins (which crashed the repair step). Each layout also varies by 1-4 ns from run to run, from small
-differences in placement, so a single run says little: compare several, and
-watch total negative slack rather than only the worst path.
+margins (which crashed the repair step).
+
+Small changes, even to unrelated logic or a flow setting, moved the
+slow-corner slack by 1-4 ns, because placement comes out differently. So
+one experiment says little: compare several, and watch total negative
+slack rather than only the worst path.
 
 ### Result
 
@@ -334,11 +352,15 @@ watch total negative slack rather than only the worst path.
 | slow, nominal / minimum parasitics | +0.07 / +0.73 ns | met |
 | slow, maximum parasitics | -0.73 ns on 2 endpoints | met |
 
-DRC, LVS and antenna checks are clean. At the slow corner about 300 signals
-still exceed the 3 ns transition limit: these cells, at 3.0 V and 125 °C,
-switch more slowly than 3 ns by themselves even with a light load. Their
+DRC, LVS and antenna checks are clean. The 3 ns transition limit is
+exceeded on 316 nets at the slow corner with maximum parasitics (169 and
+112 with nominal and minimum): these cells, at 3.0 V and 125 °C, switch
+more slowly than 3 ns by themselves even with a light load. It is also
+exceeded on 9-16 nets at the typical and fast corners. 2-5 nets exceed the
+capacitance limit and 27 the fanout limit at every corner. The cells'
 timing tables extend to 15.6 ns, so setup and hold already account for
-those slow edges. Tiny Tapeout's flow does not check slew at any corner.
+those slow edges. LibreLane reports these violations, but as Tiny Tapeout
+configures it, it does not fail the run on them.
 
 ## 8. Verification
 
@@ -351,9 +373,11 @@ The design is tested at several levels, from fast to realistic:
    See `test/README.md`.
 2. **Gate-level simulation (GL)**: the same tests run on the final netlist
    from the layout flow, the actual standard cells. This catches mistakes
-   synthesis or the flow can introduce, and anything RTL simulation glosses
-   over (such as a register that was never reset). It runs in CI after
-   hardening.
+   synthesis or the flow can introduce, and **X-propagation** problems that
+   RTL simulation hides. In RTL an `if` on an unknown value (`X`, for
+   example from a register that was never reset) simply takes the `else`
+   branch (**X-optimism**); gate-level cells pass the `X` on. It runs in CI
+   after hardening.
 3. **Co-simulation** (`sw/cosim/`): Verilator compiles the RTL to fast C++.
    Two copies of the chip, a host and a device running small firmware, talk
    over a simulated cable for millions of clock cycles.
@@ -407,4 +431,5 @@ The design is tested at several levels, from fast to realistic:
   (section 5).
 * cocotb (docs.cocotb.org) and Verilator (verilator.org) for verification.
 * For USB itself: "USB in a NutShell" (beyondlogic.org) and the USB 2.0
-  specification (usb.org), chapters 7 and 8.
+  specification (usb.org): chapter 7 (wires), 8 (packets and transactions)
+  and 9 (descriptors, requests, enumeration).

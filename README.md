@@ -65,7 +65,9 @@ On the gf180mcu layout, timing is met at the typical corner with 8.8 ns of
 slack at 48 MHz, and hold is met at every corner. DRC, LVS and the Tiny
 Tapeout precheck pass. At the slow corner (125 °C, 3.0 V) two paths miss by
 up to 0.73 ns with maximum wire parasitics (see
-[docs/design.md](docs/design.md), section 7).
+[docs/design.md](docs/design.md), section 7). In practice only a chip from
+the slow end of the process, running hot at 125 °C and 3.0 V, might fail at
+48 MHz; a typical chip at room temperature and 3.3 V has 8.8 ns to spare.
 
 There is no silicon yet. The design is tested in RTL and gate-level
 simulation, in a two-chip co-simulation, and with the Linux driver running

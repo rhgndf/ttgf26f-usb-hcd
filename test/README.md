@@ -12,10 +12,10 @@ wait for clock edges, set inputs and read outputs. Tiny Tapeout's
 
 | File | What it is |
 |------|------------|
-| `tb.v` | the **testbench**: the Verilog top level that instantiates the chip (the **DUT**, *device under test*), makes the 48 MHz clock and models the USB wires, including the pull-up and pull-down resistors and a count of clocks where both ends drive the bus at once (**bus contention**) |
+| `tb.v` | the **testbench**: the Verilog top level that instantiates the chip (the **DUT**, *device under test*), makes the 48 MHz clock and models the USB wires as a shared bus: a driven level wins, otherwise a pull-up (the chip's `uio[2]` or the model's) gives 1, otherwise 0, as if the host pull-downs were always connected. It also counts clocks where the chip and the model drive a wire to opposite levels (**bus contention**) |
 | `test.py` | the 23 tests |
 | `usb_bus.py` | a bit-level model of the other end of the USB cable: it builds and parses packets with their PID, CRC5 or CRC16, NRZI encoding and bit stuffing, so a test can play a USB host or device |
-| `pkt_buf_check.v` | a simulation-only checker: stops the simulation if the USB side or the SPI port ever takes a packet-buffer byte before it has been read from the SRAM (see docs/design.md, section 6) |
+| `pkt_buf_check.v` | a simulation-only checker: stops the simulation if the USB side or the SPI port ever takes a packet-buffer byte before it has been read from the SRAM (see docs/design.md, section 6); RTL only, not in the gate-level run |
 | `sram_model.v` | a model of the SRAM macro (`macro/`), for both RTL and gate-level simulation; its header says why it replaces the vendor's model |
 | `tb.gtkw` | a saved GTKWave view of the main signals |
 | `requirements.txt` | Python packages (cocotb, pytest) |
@@ -61,9 +61,11 @@ time) in `tb.fst`.
 By default the tests run on the **RTL**, the Verilog in `src/`. They can
 also run on the **gate-level netlist**: the list of standard cells and wires
 the layout flow produced, the circuit that will actually be manufactured.
-That catches problems synthesis or the flow can introduce, and anything
-the RTL simulation glosses over, such as a register that is never reset (it
-starts as unknown, `X`, in a gate-level simulation).
+That catches problems synthesis or the flow can introduce, and
+**X-propagation** problems that RTL simulation hides. A register that is
+never reset starts as unknown (`X`) in both. But in RTL an `if` on an `X`
+simply takes the `else` branch (**X-optimism**), while gate-level cells pass
+the `X` on, so the gate-level run shows where it spreads.
 
 The gate-level simulation gives every cell the same small delay; it does
 not use the real delays from the layout. Whether the real delays fit in a
@@ -71,7 +73,9 @@ clock cycle is checked separately by static timing analysis (see
 docs/design.md, section 7).
 
 To run it, build the layout (Tiny Tapeout's local hardening guide), copy the
-final netlist, which includes the power pins, and run with `GATES=yes`:
+final netlist, which includes the power pins, and run with `GATES=yes`. The
+standard cells' simulation models come from the PDK, so set `PDK_ROOT` to
+the directory that holds `gf180mcuD` (the PDK the flow used):
 
 ```bash
 cp ../runs/wokwi/final/pnl/tt_um_rhgndf_usb_hcd.pnl.v gate_level_netlist.v

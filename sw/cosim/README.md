@@ -26,8 +26,10 @@ each clock edge, but there are no gate delays. That is enough to check what
 the chip does, and it is fast: millions of clock cycles per second. The
 firmware and the self-test host are written as ordinary blocking code and
 run as **coroutines** (functions that can pause and resume) alongside the
-model. Each of them is an **actor** that pauses while its SPI transaction
-runs on the simulated pins.
+model. Each of them is a **cooperative task** (a coroutine the simulation
+loop schedules; the code calls it an `Actor`) that pauses while its SPI
+transaction runs on the simulated pins. *Gadget Zero* is a standard USB
+test device, see [../linux/README.md](../linux/README.md#background).
 
 * **cosim_top.v**: both instances share the 48 MHz `clk`/`rst_n`. D+/D- are
   resolved as `H drives ? H : D drives ? D : D's PULLUP ? 1 : 0` (D- pulls down
