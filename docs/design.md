@@ -89,16 +89,23 @@ continuous, plus the empty **halo** kept clear around the macro.
 ## 3. Architecture
 
 ```
-           +------------------------ tt_um_rhgndf_usb_hcd -------------------------+
-           |                                                                       |
-SPI <----->| spi_slave --+                                                         |
-           |             +--> usb_regs  <------>  usb_sie  <------>  usb_fs_phy   |<--> D+
-I2C <----->| i2c_slave --+    registers,          packets, CRC,      bits: NRZI,  |<--> D-
-           |                  packet buffer       transactions,      stuffing,    |
-           |                  (SRAM macro),       SOF timer          sampling     |
-INT <------|----------------- interrupts                                          |
-           +-----------------------------------------------------------------------+
+SPI <--> spi_slave -+
+                    +-> usb_regs --> INT    registers,
+I2C <--> i2c_slave -+      ^                interrupts,
+                           | bytes          packet buffer
+                           v                (SRAM macro)
+                        usb_sie             packets, CRC,
+                           ^                transactions,
+                           | UTMI           SOF timer
+                           v
+                        usb_fs_phy <--> D+  bits: NRZI,
+                                   <--> D-  bit stuffing,
+                                            SYNC/EOP,
+                                            sampling
 ```
+
+All of these sit inside the top-level module `tt_um_rhgndf_usb_hcd`
+(`src/project.v`).
 
 | File | Block | What it does |
 |------|-------|--------------|
